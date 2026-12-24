@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 import httpx
 
 from config import CONFIG
-from engine import BinancePublic, analyze_symbol, INTERVALS
+from engine import BinancePublic, analyze_symbol, INTERVALS, get_data_source
 from storage import init_db, save_scan, query_history, export_csv, purge_old, stats_summary
 from backtest import run_backtest, run_multi_symbol_backtest, parameter_sweep
 from paper_ledger import (
@@ -70,6 +70,7 @@ async def health():
         "status": "ok",
         "service": "CYBER SHR 1K",
         "version": "4.0.0",
+        "data_source": get_data_source(),
         "history": stats_summary(),
         "paper": get_account(),
         "ml": feature_stats(),
@@ -152,6 +153,7 @@ async def scan(
         "results": results,
         "notice": notice,
         "engine_version": "4.0.0",
+        "data_source": api.data_source,
     }
 
 
@@ -221,6 +223,31 @@ async def get_config():
 
 
 # ---------- backtest ----------
+@app.get("/backtest/multi")
+async def backtest_multi(
+    symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT", description="Comma-separated"),
+    interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
+    hold_bars: int = Query(6, ge=1, le=48),
+    limit: int = Query(400, ge=100, le=800),
+):
+    syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if not syms or len(syms) > 15:
+        raise HTTPException(status_code=400, detail="Provide 1-15 symbols")
+    api = BinancePublic(app.state.http)
+    now_ms = int(time.time() * 1000)
+    symbol_klines: dict[str, list] = {}
+    for s in syms:
+        try:
+            kl = await api.klines(s, interval, limit=limit)
+            symbol_klines[s] = [r for r in kl if int(r[6]) < now_ms]
+        except Exception:
+            continue
+    if not symbol_klines:
+        raise HTTPException(status_code=502, detail="No klines fetched")
+    return run_multi_symbol_backtest(symbol_klines, hold_bars=hold_bars)
+
+
+
 @app.get("/backtest/{symbol}")
 async def backtest_symbol(
     symbol: str,
@@ -244,30 +271,6 @@ async def backtest_symbol(
     summary["interval"] = interval
     summary["candles_used"] = len(closed)
     return summary
-
-
-@app.get("/backtest/multi")
-async def backtest_multi(
-    symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT", description="Comma-separated"),
-    interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
-    hold_bars: int = Query(6, ge=1, le=48),
-    limit: int = Query(400, ge=100, le=800),
-):
-    syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
-    if not syms or len(syms) > 15:
-        raise HTTPException(status_code=400, detail="Provide 1-15 symbols")
-    api = BinancePublic(app.state.http)
-    now_ms = int(time.time() * 1000)
-    symbol_klines: dict[str, list] = {}
-    for s in syms:
-        try:
-            kl = await api.klines(s, interval, limit=limit)
-            symbol_klines[s] = [r for r in kl if int(r[6]) < now_ms]
-        except Exception:
-            continue
-    if not symbol_klines:
-        raise HTTPException(status_code=502, detail="No klines fetched")
-    return run_multi_symbol_backtest(symbol_klines, hold_bars=hold_bars)
 
 
 @app.get("/backtest/sweep/{symbol}")

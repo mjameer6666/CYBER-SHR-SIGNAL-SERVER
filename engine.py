@@ -10,6 +10,19 @@ from config import CONFIG
 from indicators import candle_features
 
 BASE = "https://fapi.binance.com"
+SPOT_BASE = "https://data-api.binance.vision"
+
+# শেষ কোন উৎস থেকে ডেটা এসেছে (health/scan-এ দেখানোর জন্য)
+_data_mode = {"mode": "unknown"}
+
+
+def get_data_source() -> str:
+    mode = _data_mode["mode"]
+    if mode == "futures":
+        return "futures"
+    if mode == "spot-mirror":
+        return "spot-mirror (funding/OI নেই)"
+    return "unknown"
 INTERVALS = ("1m", "3m", "5m", "15m")
 
 # Simple in-memory universe cache
@@ -24,11 +37,29 @@ def _safe_num(value, default=0.0):
 
 
 class BinancePublic:
+    """Futures প্রথমে; দেশ থেকে আটকানো (451) হলে Spot mirror fallback।"""
+
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
+        self.mode = _data_mode["mode"] if _data_mode["mode"] != "unknown" else None
+
+    @property
+    def data_source(self) -> str:
+        if self.mode == "spot-mirror":
+            return "spot-mirror (funding/OI নেই)"
+        return "futures"
+
+    def _set_mode(self, mode: str):
+        self.mode = mode
+        _data_mode["mode"] = mode
 
     async def get(self, path: str, params: dict | None = None):
         response = await self.client.get(BASE + path, params=params, timeout=15)
+        response.raise_for_status()
+        return response.json()
+
+    async def get_spot(self, path: str, params: dict | None = None):
+        response = await self.client.get(SPOT_BASE + path, params=params, timeout=15)
         response.raise_for_status()
         return response.json()
 
@@ -41,18 +72,34 @@ class BinancePublic:
             and limit <= len(_universe_cache["symbols"])
         ):
             return _universe_cache["symbols"][:limit]
-
-        info, tickers = await asyncio.gather(
-            self.get("/fapi/v1/exchangeInfo"),
-            self.get("/fapi/v1/ticker/24hr"),
-        )
-        eligible = {
-            x["symbol"]
-            for x in info["symbols"]
-            if x.get("status") == "TRADING"
-            and x.get("quoteAsset") == "USDT"
-            and x.get("contractType") == "PERPETUAL"
-        }
+        try:
+            if self.mode == "spot-mirror":
+                raise RuntimeError("spot mode")
+            info, tickers = await asyncio.gather(
+                self.get("/fapi/v1/exchangeInfo"),
+                self.get("/fapi/v1/ticker/24hr"),
+            )
+            eligible = {
+                x["symbol"]
+                for x in info["symbols"]
+                if x.get("status") == "TRADING"
+                and x.get("quoteAsset") == "USDT"
+                and x.get("contractType") == "PERPETUAL"
+            }
+            self._set_mode("futures")
+        except Exception:
+            info, tickers = await asyncio.gather(
+                self.get_spot("/api/v3/exchangeInfo"),
+                self.get_spot("/api/v3/ticker/24hr"),
+            )
+            eligible = {
+                x["symbol"]
+                for x in info["symbols"]
+                if x.get("status") == "TRADING"
+                and x.get("quoteAsset") == "USDT"
+                and x.get("isSpotTradingAllowed", True)
+            }
+            self._set_mode("spot-mirror")
         liquid = [x for x in tickers if x.get("symbol") in eligible]
         liquid.sort(key=lambda x: float(x.get("quoteVolume", 0)), reverse=True)
         symbols = [x["symbol"] for x in liquid]
@@ -64,26 +111,41 @@ class BinancePublic:
 
     async def klines(self, symbol: str, interval: str, limit: int | None = None):
         limit = limit or CONFIG.kline_limit
-        return await self.get(
-            "/fapi/v1/klines",
-            {"symbol": symbol, "interval": interval, "limit": limit},
-        )
+        params = {"symbol": symbol, "interval": interval, "limit": limit}
+        if self.mode != "spot-mirror":
+            try:
+                rows = await self.get("/fapi/v1/klines", params)
+                self._set_mode("futures")
+                return rows
+            except Exception:
+                self._set_mode("spot-mirror")
+        return await self.get_spot("/api/v3/klines", params)
 
     async def deep_data(self, symbol: str, interval: str):
+        if self.mode == "spot-mirror":
+            # Spot-এ funding/OI/long-short/taker নেই — neutral মান, score চলবে
+            try:
+                depth = await self.get_spot(
+                    "/api/v3/depth", {"symbol": symbol, "limit": 20}
+                )
+            except Exception as exc:
+                depth = exc
+            return (depth, [], {}, [], [])
+        period = interval if interval in ("5m", "15m") else "5m"
         calls = await asyncio.gather(
             self.get("/fapi/v1/depth", {"symbol": symbol, "limit": 20}),
             self.get(
                 "/futures/data/openInterestHist",
-                {"symbol": symbol, "period": interval, "limit": 2},
+                {"symbol": symbol, "period": period, "limit": 2},
             ),
             self.get("/fapi/v1/premiumIndex", {"symbol": symbol}),
             self.get(
                 "/futures/data/globalLongShortAccountRatio",
-                {"symbol": symbol, "period": interval, "limit": 1},
+                {"symbol": symbol, "period": period, "limit": 1},
             ),
             self.get(
                 "/futures/data/takerlongshortRatio",
-                {"symbol": symbol, "period": interval, "limit": 1},
+                {"symbol": symbol, "period": period, "limit": 1},
             ),
             return_exceptions=True,
         )
@@ -208,6 +270,7 @@ async def analyze_symbol(
                     "score": 0,
                     "reason": "Incomplete market data: " + ", ".join(missing),
                     "data_status": "PARTIAL",
+                    "data_source": api.data_source,
                 }
 
             components = _score_components(primary, feats, tuple(deep))
@@ -260,6 +323,7 @@ async def analyze_symbol(
                 },
                 "reason": reason,
                 "data_status": "COMPLETE",
+                "data_source": api.data_source,
                 "candle_policy": "closed candles only",
                 "engine_version": "3.0.0",
             }
@@ -270,4 +334,5 @@ async def analyze_symbol(
                 "score": 0,
                 "reason": f"Scan error: {type(exc).__name__}: {exc}",
                 "data_status": "ERROR",
+                "data_source": api.data_source,
             }
