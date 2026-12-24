@@ -1,0 +1,16 @@
+name: Keep Render server awake
+
+on:
+  schedule:
+    # প্রতি ১০ মিনিটে ping — Render free ১৫ মিনিট অলস থাকলে ঘুমায়
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /health
+        run: |
+          curl -s -m 90 -o /dev/null -w "health HTTP %{http_code}\n" \
+            https://cyber-shr-signal-server.onrender.com/health || true
