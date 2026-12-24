@@ -10,7 +10,14 @@ from pydantic import BaseModel, Field
 import httpx
 
 from config import CONFIG
-from engine import BinancePublic, analyze_symbol, INTERVALS, get_data_source
+from engine import (
+    BinancePublic,
+    analyze_symbol,
+    INTERVALS,
+    get_data_source,
+    get_futures_status,
+    ENGINE_VERSION,
+)
 from storage import init_db, save_scan, query_history, export_csv, purge_old, stats_summary, daily_report
 from backtest import run_backtest, run_multi_symbol_backtest, parameter_sweep
 from paper_ledger import (
@@ -63,7 +70,7 @@ app = FastAPI(
         "History, backtest sweep, WebSocket live klines, paper ledger, "
         "notifications, and optional ML. No exchange keys, no real orders."
     ),
-    version="4.3.0",
+    version=ENGINE_VERSION,
     lifespan=lifespan,
 )
 
@@ -74,8 +81,10 @@ async def health():
     return {
         "status": "ok",
         "service": "CYBER SHR 1K",
-        "version": "4.3.0",
+        "version": ENGINE_VERSION,
         "data_source": get_data_source(),
+        "markets": ["spot", "futures"],
+        "futures": get_futures_status(),
         "history": stats_summary(),
         "paper": get_account(),
         "ml": feature_stats(),
@@ -100,13 +109,14 @@ async def scan(
     persist: int = Query(1, ge=0, le=1),
     store_ml_features: int = Query(1, ge=0, le=1),
     notify: int = Query(1, ge=0, le=1),
+    market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
-    api = BinancePublic(app.state.http)
+    api = BinancePublic(app.state.http, market=market)
     started = time.time()
     try:
         symbols = await api.universe(universe_limit)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Binance universe failed: {type(exc).__name__}")
+        raise HTTPException(status_code=502, detail=f"Universe failed ({market}): {type(exc).__name__}")
 
     sem = asyncio.Semaphore(concurrency)
     results = await asyncio.gather(
@@ -163,6 +173,7 @@ async def scan(
     return {
         "generated_at": generated_at,
         "interval": interval,
+        "market": market,
         "symbols_requested": len(symbols),
         "symbols_returned": len(results),
         "elapsed_seconds": elapsed,
@@ -172,13 +183,17 @@ async def scan(
         "paper_auto": paper_auto,
         "results": results,
         "notice": notice,
-        "engine_version": "4.3.0",
+        "engine_version": ENGINE_VERSION,
         "data_source": api.data_source,
     }
 
 
 @app.get("/signal/{symbol}")
-async def signal(symbol: str, interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$")):
+async def signal(
+    symbol: str,
+    interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
+    market: str = Query("spot", pattern="^(spot|futures)$"),
+):
     symbol = symbol.upper()
     if not symbol.endswith("USDT") or not symbol.isalnum():
         raise HTTPException(status_code=400, detail="Use e.g. BTCUSDT")
@@ -186,7 +201,7 @@ async def signal(symbol: str, interval: str = Query("5m", pattern="^(1m|3m|5m|15
     if FEED._running and FEED.is_stale(symbol, interval):
         # still compute from REST, but flag
         pass
-    api = BinancePublic(app.state.http)
+    api = BinancePublic(app.state.http, market=market)
     result = await analyze_symbol(api, symbol, interval, asyncio.Semaphore(1))
     live = FEED.get(symbol, interval)
     if live:
@@ -237,10 +252,11 @@ async def get_config():
         "min_aligned": CONFIG.min_aligned,
         "require_mtf": CONFIG.require_mtf,
         "intervals": list(INTERVALS),
+        "markets": ["spot", "futures"],
         "paper_sl_pct": CONFIG.paper_sl_pct,
         "paper_tp_pct": CONFIG.paper_tp_pct,
         "stale_data_sec": CONFIG.stale_data_sec,
-        "engine_version": "4.3.0",
+        "engine_version": ENGINE_VERSION,
     }
 
 
@@ -251,11 +267,12 @@ async def backtest_multi(
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
     hold_bars: int = Query(6, ge=1, le=48),
     limit: int = Query(400, ge=100, le=800),
+    market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
     if not syms or len(syms) > 15:
         raise HTTPException(status_code=400, detail="Provide 1-15 symbols")
-    api = BinancePublic(app.state.http)
+    api = BinancePublic(app.state.http, market=market)
     now_ms = int(time.time() * 1000)
     symbol_klines: dict[str, list] = {}
     for s in syms:
@@ -266,7 +283,10 @@ async def backtest_multi(
             continue
     if not symbol_klines:
         raise HTTPException(status_code=502, detail="No klines fetched")
-    return run_multi_symbol_backtest(symbol_klines, hold_bars=hold_bars)
+    result = run_multi_symbol_backtest(symbol_klines, hold_bars=hold_bars)
+    result["market"] = market
+    result["data_source"] = api.data_source
+    return result
 
 
 
@@ -277,11 +297,12 @@ async def backtest_symbol(
     hold_bars: int = Query(6, ge=1, le=48),
     limit: int = Query(500, ge=100, le=1000),
     min_score: int = Query(65, ge=40, le=95),
+    market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
     symbol = symbol.upper()
     if not symbol.endswith("USDT") or not symbol.isalnum():
         raise HTTPException(status_code=400, detail="Invalid symbol")
-    api = BinancePublic(app.state.http)
+    api = BinancePublic(app.state.http, market=market)
     try:
         klines = await api.klines(symbol, interval, limit=limit)
     except Exception as exc:
@@ -291,6 +312,8 @@ async def backtest_symbol(
     summary = run_backtest(closed, hold_bars=hold_bars, min_score=min_score)
     summary["symbol"] = symbol
     summary["interval"] = interval
+    summary["market"] = market
+    summary["data_source"] = api.data_source_for(symbol)
     summary["candles_used"] = len(closed)
     return summary
 
@@ -301,9 +324,10 @@ async def backtest_sweep(
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
     limit: int = Query(500, ge=150, le=1000),
     top_n: int = Query(10, ge=1, le=30),
+    market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
     symbol = symbol.upper()
-    api = BinancePublic(app.state.http)
+    api = BinancePublic(app.state.http, market=market)
     try:
         klines = await api.klines(symbol, interval, limit=limit)
     except Exception as exc:
@@ -313,6 +337,8 @@ async def backtest_sweep(
     result = parameter_sweep(closed, top_n=top_n)
     result["symbol"] = symbol
     result["interval"] = interval
+    result["market"] = market
+    result["data_source"] = api.data_source_for(symbol)
     result["candles_used"] = len(closed)
     return result
 
@@ -389,10 +415,11 @@ async def paper_reset(balance: float | None = None):
 async def paper_open_from_signal(
     symbol: str,
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
+    market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
     """Analyze symbol; if BUY/SELL, open paper position at current price."""
     symbol = symbol.upper()
-    api = BinancePublic(app.state.http)
+    api = BinancePublic(app.state.http, market=market)
     result = await analyze_symbol(api, symbol, interval, asyncio.Semaphore(1))
     if result.get("signal") not in ("BUY", "SELL"):
         return {"opened": False, "reason": "signal is WAIT", "signal": result}
@@ -401,7 +428,7 @@ async def paper_open_from_signal(
             symbol,
             result["signal"],
             float(result["price"]),
-            meta={"score": result.get("score"), "from": "signal"},
+            meta={"score": result.get("score"), "from": "signal", "market": market},
         )
         return {"opened": True, "position": pos, "signal": result}
     except ValueError as e:
@@ -491,29 +518,49 @@ async def ml_train():
 
 
 @app.get("/ml/predict/{symbol}")
-async def ml_predict(symbol: str, interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$")):
+async def ml_predict(
+    symbol: str,
+    interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
+    market: str = Query("spot", pattern="^(spot|futures)$"),
+):
     symbol = symbol.upper()
-    api = BinancePublic(app.state.http)
+    api = BinancePublic(app.state.http, market=market)
     result = await analyze_symbol(api, symbol, interval, asyncio.Semaphore(1))
     pred = predict_proba(result)
-    return {"symbol": symbol, "signal_engine": result, "ml": pred}
+    return {
+        "symbol": symbol,
+        "market": market,
+        "data_source": result.get("data_source"),
+        "signal_engine": result,
+        "ml": pred,
+    }
 
 
 # ---------- বাজার: gainers/losers/নতুন কয়েন ----------
-_market_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+_market_cache: dict[str, dict[str, Any]] = {
+    "spot": {"ts": 0.0, "data": None},
+    "futures": {"ts": 0.0, "data": None},
+}
 
 
 @app.get("/market/overview")
-async def market_overview():
-    """Top Gainers/Losers (২৪ঘণ্টা) + নতুন কয়েন (দৈনিক candle বয়স দিয়ে)।"""
+async def market_overview(market: str = Query("spot", pattern="^(spot|futures)$")):
+    """Top Gainers/Losers (২৪ঘণ্টা) + নতুন কয়েন (দৈনিক candle বয়স দিয়ে)।
+
+    market=futures হলে Bitget USDT-Futures (ব্যর্থ হলে OKX) তালিকা থেকে।
+    """
     now = time.time()
-    if _market_cache["data"] and now - _market_cache["ts"] < 600:
-        return _market_cache["data"]
-    api = BinancePublic(app.state.http)
+    cache = _market_cache[market]
+    if cache["data"] and now - cache["ts"] < 600:
+        return cache["data"]
+    api = BinancePublic(app.state.http, market=market)
     try:
-        tickers = await api.spot_tickers()
+        tickers = (
+            await api.futures_tickers() if market == "futures"
+            else await api.spot_tickers()
+        )
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Binance ticker failed: {type(exc).__name__}")
+        raise HTTPException(status_code=502, detail=f"Ticker failed ({market}): {type(exc).__name__}")
 
     def row(t):
         return {
@@ -529,9 +576,11 @@ async def market_overview():
     gainers = [row(t) for t in liquid[:15]]
     losers = [row(t) for t in liquid[-15:]][::-1]
 
-    # নতুন কয়েন: বেশি volume-এর প্রথম 150টার দৈনিক বয়স দেখা (cache ১০ মিনিট)
-    candidates = sorted(tickers, key=lambda t: float(t.get("quoteVolume") or 0), reverse=True)[:150]
-    sem = asyncio.Semaphore(10)
+    # নতুন কয়েন: বেশি volume-এর প্রথম কয়েকটার দৈনিক বয়স দেখা (cache ১০ মিনিট)।
+    # Futures-এ Bitget-এর rate limit বাঁচাতে কম প্রার্থী ও কম concurrency।
+    cand_limit, conc = (60, 5) if market == "futures" else (150, 10)
+    candidates = sorted(tickers, key=lambda t: float(t.get("quoteVolume") or 0), reverse=True)[:cand_limit]
+    sem = asyncio.Semaphore(conc)
 
     async def age_of(t):
         async with sem:
@@ -540,27 +589,46 @@ async def market_overview():
 
     aged = await asyncio.gather(*[age_of(t) for t in candidates])
     new_coins = []
+    ages_known = 0
     for t, age in aged:
-        if age is not None and age < 31:
-            r = row(t)
-            r["age_days"] = age
-            new_coins.append(r)
+        if age is not None:
+            ages_known += 1
+            if age < 31:
+                r = row(t)
+                r["age_days"] = age
+                new_coins.append(r)
     new_coins.sort(key=lambda x: x["age_days"])
 
-    data = {
-        "gainers": gainers,
-        "losers": losers,
-        "new_coins": new_coins[:20],
-        "data_source": "spot-mirror (funding/OI নেই)",
-        "note": (
+    if market == "futures":
+        note = (
+            "Futures তালিকা Bitget USDT-Futures থেকে (ব্যর্থ হলে OKX); Binance Futures "
+            "এই দেশ/Render থেকে আটকানো, দাম প্রায় একই কিন্তু হুবহু নয়। "
+            f"নতুন কয়েন মানে Futures-এ দৈনিক candle ৩১ দিনের কম (বেশি volume-এর প্রথম {cand_limit}টা যাচাই, "
+            "তাই একদম ছোট নতুন কয়েন বাদ পড়তে পারে)। "
+            "Gainers/Losers-এ ২৪ঘণ্টায় অন্তত ১০ লাখ USDT volume-এর কয়েনই আছে।"
+        )
+        if ages_known == 0:
+            note += " দৈনিক candle বয়স যাচাই করা যায়নি বলে নতুন কয়েনের তালিকা খালি।"
+        data_source = api.data_source
+    else:
+        note = (
             "নতুন কয়েন মানে Binance Spot-এ দৈনিক candle ৩১ দিনের কম এমন কয়েন "
             "(বেশি volume-এর প্রথম ১৫০টা যাচাই করা হয়, তাই একদম ছোট নতুন কয়েন বাদ পড়তে পারে)। "
             "Gainers/Losers-এ ২৪ঘণ্টায় অন্তত ১০ লাখ USDT volume-এর কয়েনই আছে।"
-        ),
+        )
+        data_source = "spot-mirror (funding/OI নেই)"
+
+    data = {
+        "market": market,
+        "gainers": gainers,
+        "losers": losers,
+        "new_coins": new_coins[:20],
+        "data_source": data_source,
+        "note": note,
         "generated_at": int(now * 1000),
     }
-    _market_cache["ts"] = now
-    _market_cache["data"] = data
+    cache["ts"] = now
+    cache["data"] = data
     return data
 
 

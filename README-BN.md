@@ -9,6 +9,7 @@ CYBER SHR 1K Signal Engine V4-এর backend সার্ভার। Binance Fu
 - Render ফ্রি প্ল্যানে ১৫ মিনিট কেউ না ডাকলে সার্ভার ঘুমিয়ে যায়; পরের ডাকে জাগতে প্রায় ১ মিনিট লাগতে পারে।
 - ফ্রি প্ল্যানে স্থায়ী ডিস্ক নেই — সার্ভার restart/ঘুম থেকে জাগলে history, paper ledger আর ML feature-এর ডেটাবেস মুছে নতুন করে শুরু হতে পারে।
 - Binance কোনো অঞ্চল থেকে 451 দিলে scan-এ error JSON আসবে, সার্ভার ভেঙে পড়বে না।
+- **Futures মোডের ডেটা Binance থেকে নয়:** Binance Futures (fapi) এই দেশ থেকে ও Render থেকে 451 আটকানো, তাই `market=futures` মোডে ডেটা আসে **Bitget USDT-Futures** থেকে (Bitget ব্যর্থ হলে **OKX USDT-SWAP** fallback)। দাম Binance-এর প্রায় একই, কিন্তু হুবহু এক নয় — ছোট পার্থক্য থাকতে পারে। funding rate, open interest, order book ও long/short ratio Bitget-এর আসল মান; taker ratio পাওয়া যায় না বলে neutral ধরা হয়। এটা শুধু ডেটা/সিগন্যাল — **আসল order নয়**, কোনো exchange-এই order পাঠানো হয় না।
 
 ## Render-এ বসানোর ধাপ
 
@@ -35,3 +36,14 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 - `/report/daily` — আজকের সিগন্যাল ও paper ফলাফল (Asia/Dhaka তারিখ)।
 - ML অ্যাডভান্স ট্রেনিং: `/ml/train` এখন বড় ১২ কয়েনের ঐতিহাসিক 5m klines থেকে হাজার হাজার নমুনা বানায় (পরের ৯০ মিনিটে +1.5% TP আগে ছুঁলে BUY জয়, -1% SL আগে ছুঁলে হার), walk-forward (সময় অনুযায়ী ভাগ, random নয়) accuracy/precision/recall দেয়। `/ml/stats`-এ বিস্তারিত। Scan কার্ডে `ml_probability` আসে। Accuracy লাভের নিশ্চয়তা নয়।
 - সার্ভার জাগিয়ে রাখা: `.github/workflows/keep-alive.yml` প্রতি ১০ মিনিটে `/health` ping করে। হিসাব: Render free মাসে 750 ঘণ্টা; ২৪/৭ জাগা থাকলে মাসে ~720 ঘণ্টা — সীমার ভেতরে, তবে একই অ্যাকাউন্টে অন্য free সার্ভিস চললে ঘণ্টা ভাগ হয়ে যাবে। GitHub-এর schedule মাঝে মাঝে দেরি করতে পারে, তখন সার্ভার ঘুমিয়ে গিয়ে পরের ডাকে জাগবে (~১ মিনিট)।
+
+## v4.5.0-এর নতুন জিনিস — Futures মোড
+
+- সব প্রাসঙ্গিক endpoint-এ `market=spot|futures` query param (ডিফল্ট `spot`, আগের আচরণ অপরিবর্তিত): `/scan`, `/signal/{symbol}`, `/backtest/{symbol}`, `/backtest/multi`, `/backtest/sweep/{symbol}`, `/ml/predict/{symbol}`, `/market/overview`, `/paper/open-from-signal/{symbol}`।
+- `market=futures` হলে কয়েনের তালিকা Bitget USDT-Futures থেকে quoteVolume অনুযায়ী — শুধু Futures-এ থাকা কয়েনও আসে (যেমন VVVUSDT, যেটা Spot-এ নেই বলে আগে আসত না)। Candle Bitget থেকে (ব্যর্থ হলে OKX), Binance ফরম্যাটে সাজানো বলে indicators/backtest/ML আগের মতোই চলে।
+- Futures সিগন্যালে আসল `funding_rate`, `open_interest` (মান + আগের snapshot-এর সঙ্গে `open_interest_change_pct`; সার্ভার চালুর পর প্রথম দেখায় বদল 0, snapshot প্রায় ৫ মিনিট পরপর নবায়ন হয়), order book imbalance ও long/short ratio থাকে — score-এর funding/OI অংশ আবার সত্যিকারের মান পায়। Taker ratio পাওয়া যায় না বলে neutral 1.0।
+- উত্তরে `market` ফিল্ড (`"spot"`/`"futures"`) ও স্পষ্ট `data_source` থাকে: `futures-bitget (Binance Futures আটকানো, দাম প্রায় একই)` বা OKX fallback হলে `futures-okx (...)`।
+- `/market/overview?market=futures` — Futures gainers/losers ও নতুন কয়েন (Futures দৈনিক candle বয়স < ৩১ দিন; বেশি volume-এর প্রথম ৬০টা যাচাই)।
+- `/health`-এ version 4.5.0 ও `futures` অংশে ডেটার অবস্থা (শেষ সফল উৎস, শেষ সফল সময়, শেষ error, universe-এর কয়েন সংখ্যা)।
+- Paper অটো-ট্রেড আগের মতোই scan ফলাফলে চলে — Futures scan-এ BUY/SELL এলেও paper entry হবে। আসল order কখনো নয়।
+- উদাহরণ: `/signal/VVVUSDT?interval=5m&market=futures`, `/scan?interval=15m&universe_limit=10&market=futures`

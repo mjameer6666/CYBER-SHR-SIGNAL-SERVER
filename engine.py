@@ -1,4 +1,13 @@
-"""CYBER SHR 1K Signal Engine V3 — public market data analysis."""
+"""CYBER SHR 1K Signal Engine — public market data analysis.
+
+দুই মোড:
+- spot (ডিফল্ট, আগের আচরণ): Binance Futures fapi প্রথমে, দেশ থেকে
+  আটকানো (451) হলে Binance Spot mirror (funding/OI নেই)।
+- futures: Binance Futures এখান থেকে ও Render থেকে 451 আটকানো, তাই
+  Bitget USDT-Futures public ডেটা (আসল funding/OI/order book/long-short),
+  Bitget ব্যর্থ হলে OKX USDT-SWAP fallback। দাম Binance-এর প্রায় একই,
+  হুবহু নয়। আসল order কখনো নয়।
+"""
 from __future__ import annotations
 import asyncio
 import time
@@ -11,9 +20,31 @@ from indicators import candle_features
 
 BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://data-api.binance.vision"
+BITGET_BASE = "https://api.bitget.com"
+OKX_BASE = "https://www.okx.com"
+
+ENGINE_VERSION = "4.5.0"
+
+FUTURES_SOURCE_LABELS = {
+    "bitget": "futures-bitget (Binance Futures আটকানো, দাম প্রায় একই)",
+    "okx": "futures-okx (Binance Futures আটকানো, দাম প্রায় একই)",
+}
+
+
+def futures_source_label(source: str | None) -> str:
+    return FUTURES_SOURCE_LABELS.get(source or "bitget", FUTURES_SOURCE_LABELS["bitget"])
+
 
 # শেষ কোন উৎস থেকে ডেটা এসেছে (health/scan-এ দেখানোর জন্য)
 _data_mode = {"mode": "unknown"}
+
+# Futures ডেটার অবস্থা (health-এর জন্য)
+_futures_state: dict[str, Any] = {
+    "source": None,          # শেষ সফল উৎস: "bitget" / "okx"
+    "last_ok_at": None,      # epoch ms
+    "last_error": None,      # শেষ ব্যর্থতার সংক্ষিপ্ত বিবরণ
+    "universe_symbols": 0,   # শেষ universe-এ মোট কয়েন
+}
 
 
 def get_data_source() -> str:
@@ -23,10 +54,102 @@ def get_data_source() -> str:
     if mode == "spot-mirror":
         return "spot-mirror (funding/OI নেই)"
     return "unknown"
+
+
+def get_futures_status() -> dict[str, Any]:
+    """Futures ডেটার অবস্থা — /health-এ দেখানোর জন্য।"""
+    return {
+        "available": True,
+        "primary": "bitget",
+        "fallback": "okx",
+        "last_source": _futures_state["source"],
+        "data_source": futures_source_label(_futures_state["source"]),
+        "last_ok_at": _futures_state["last_ok_at"],
+        "last_error": _futures_state["last_error"],
+        "universe_symbols": _futures_state["universe_symbols"],
+        "oi_cache_symbols": len(_oi_cache),
+        "note": (
+            "Binance Futures এই দেশ/Render থেকে 451 আটকানো বলে Futures ডেটা "
+            "Bitget থেকে আসে (ব্যর্থ হলে OKX)। দাম প্রায় একই, হুবহু নয়। আসল order নয়।"
+        ),
+    }
+
+
 INTERVALS = ("1m", "3m", "5m", "15m")
 
-# Simple in-memory universe cache
+_INTERVAL_MS = {
+    "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000,
+    "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000,
+}
+_BITGET_GRANULARITY = {
+    "1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m",
+    "1h": "1H", "4h": "4H", "1d": "1D",
+}
+_OKX_BAR = {
+    "1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m",
+    "1h": "1H", "4h": "4H", "1d": "1Dutc",
+}
+
+# Simple in-memory universe cache (spot ও futures আলাদা)
 _universe_cache: dict[str, Any] = {"ts": 0.0, "symbols": []}
+_futures_universe_cache: dict[str, Any] = {"ts": 0.0, "symbols": [], "source": None}
+
+# Open interest-এর আগের দেখা মান (source+symbol অনুযায়ী)।
+# % বদল এই snapshot-এর সঙ্গে মাপা হয়; snapshot ~৫ মিনিট পরপর নবায়ন হয়
+# যাতে বদলটা অর্থবহ হয় (প্রতি সেকেন্ডে বদলালে সবসময় প্রায় 0 আসত)।
+# সার্ভার restart হলে প্রথম দেখায় বদল 0 — সৎ হিসাব।
+_OI_SNAPSHOT_SEC = 300
+_oi_cache: dict[tuple[str, str], dict[str, float]] = {}
+
+
+def _oi_baseline(source: str, symbol: str, current: float) -> float:
+    """আগের snapshot মান ফেরত দেয় (বদল মাপার ভিত্তি), দরকারে নবায়ন করে।"""
+    now = time.time()
+    entry = _oi_cache.get((source, symbol))
+    if entry is None:
+        _oi_cache[(source, symbol)] = {"value": current, "ts": now}
+        return current
+    baseline = entry["value"]
+    if now - entry["ts"] >= _OI_SNAPSHOT_SEC:
+        _oi_cache[(source, symbol)] = {"value": current, "ts": now}
+    return baseline
+
+
+def _futures_ok(source: str) -> None:
+    _futures_state["source"] = source
+    _futures_state["last_ok_at"] = int(time.time() * 1000)
+
+
+def _futures_err(source: str, exc: Exception) -> None:
+    _futures_state["last_error"] = f"{source}: {type(exc).__name__}: {exc}"[:200]
+
+
+def _okx_inst_id(symbol: str) -> str:
+    base = symbol[:-4] if symbol.endswith("USDT") else symbol
+    return f"{base}-USDT-SWAP"
+
+
+def _normalize_candle(ts, o, h, l, c, base_vol, quote_vol, interval: str) -> list:
+    """Bitget/OKX candle → Binance kline ফরম্যাট (indicators/backtest/ml অপরিবর্তিত)।
+
+    [openTime, open, high, low, close, baseVol, closeTime, quoteVol,
+     0, takerBuyBase, takerBuyQuote, 0]
+    taker ভাগ জানা নেই বলে অর্ধেক (neutral 0.5) ধরা হয়।
+    """
+    open_time = int(float(ts))
+    base_v = _safe_num(base_vol)
+    quote_v = _safe_num(quote_vol)
+    return [
+        open_time,
+        str(o), str(h), str(l), str(c),
+        str(base_v),
+        open_time + _INTERVAL_MS.get(interval, 300_000) - 1,
+        str(quote_v),
+        0,
+        str(base_v / 2),
+        str(quote_v / 2),
+        0,
+    ]
 
 
 def _safe_num(value, default=0.0):
@@ -37,17 +160,38 @@ def _safe_num(value, default=0.0):
 
 
 class BinancePublic:
-    """Futures প্রথমে; দেশ থেকে আটকানো (451) হলে Spot mirror fallback।"""
+    """market="spot" (ডিফল্ট): Binance Futures প্রথমে, 451 হলে Spot mirror।
+    market="futures": Bitget USDT-Futures, ব্যর্থ হলে OKX USDT-SWAP fallback।"""
 
-    def __init__(self, client: httpx.AsyncClient):
+    def __init__(self, client: httpx.AsyncClient, market: str = "spot"):
         self.client = client
+        self.market = market if market in ("spot", "futures") else "spot"
         self.mode = _data_mode["mode"] if _data_mode["mode"] != "unknown" else None
+        # futures মোডে শেষ সফল উৎস ("bitget"/"okx"); symbol অনুযায়ীও রাখা
+        # হয় যাতে scan-এ এক কয়েন fallback হলেও বাকিদের লেবেল না বদলায়।
+        self.futures_source: str | None = None
+        self._symbol_source: dict[str, str] = {}
 
     @property
     def data_source(self) -> str:
+        if self.market == "futures":
+            return futures_source_label(self.futures_source)
         if self.mode == "spot-mirror":
             return "spot-mirror (funding/OI নেই)"
         return "futures"
+
+    def data_source_for(self, symbol: str) -> str:
+        if self.market == "futures":
+            return futures_source_label(
+                self._symbol_source.get(symbol) or self.futures_source
+            )
+        return self.data_source
+
+    def _set_futures_source(self, source: str, symbol: str | None = None):
+        self.futures_source = source
+        if symbol:
+            self._symbol_source[symbol] = source
+        _futures_ok(source)
 
     def _set_mode(self, mode: str):
         self.mode = mode
@@ -63,7 +207,229 @@ class BinancePublic:
         response.raise_for_status()
         return response.json()
 
+    async def _get_bitget(self, path: str, params: dict | None = None):
+        response = await self.client.get(BITGET_BASE + path, params=params, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if str(payload.get("code")) != "00000":
+            raise RuntimeError(f"Bitget error {payload.get('code')}: {payload.get('msg')}")
+        return payload.get("data")
+
+    async def _get_okx(self, path: str, params: dict | None = None):
+        response = await self.client.get(OKX_BASE + path, params=params, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if str(payload.get("code")) != "0":
+            raise RuntimeError(f"OKX error {payload.get('code')}: {payload.get('msg')}")
+        return payload.get("data")
+
+    # ---------- Futures (Bitget প্রধান, OKX fallback) ----------
+    async def _futures_tickers_bitget(self) -> list[dict]:
+        rows = await self._get_bitget(
+            "/api/v2/mix/market/tickers", {"productType": "USDT-FUTURES"}
+        )
+        out = []
+        for t in rows or []:
+            symbol = str(t.get("symbol") or "")
+            if not symbol.endswith("USDT") or not symbol.isalnum():
+                continue
+            out.append({
+                "symbol": symbol,
+                "lastPrice": _safe_num(t.get("lastPr")),
+                # Bitget change24h ভগ্নাংশে আসে (0.118 = +11.8%)
+                "priceChangePercent": _safe_num(t.get("change24h")) * 100,
+                "quoteVolume": _safe_num(t.get("quoteVolume")),
+                "funding_rate": _safe_num(t.get("fundingRate")),
+            })
+        if not out:
+            raise RuntimeError("Bitget tickers empty")
+        return out
+
+    async def _futures_tickers_okx(self) -> list[dict]:
+        rows = await self._get_okx(
+            "/api/v5/market/tickers", {"instType": "SWAP"}
+        )
+        out = []
+        for t in rows or []:
+            inst = str(t.get("instId") or "")
+            if not inst.endswith("-USDT-SWAP"):
+                continue
+            symbol = inst[: -len("-USDT-SWAP")] + "USDT"
+            if not symbol.isalnum():
+                continue
+            last = _safe_num(t.get("last"))
+            open24 = _safe_num(t.get("open24h"))
+            out.append({
+                "symbol": symbol,
+                "lastPrice": last,
+                "priceChangePercent": ((last / open24 - 1) * 100) if open24 else 0.0,
+                # volCcy24h বেস কয়েনে; দাম দিয়ে গুণ করে USDT volume আন্দাজ
+                "quoteVolume": _safe_num(t.get("volCcy24h")) * last,
+                "funding_rate": 0.0,
+            })
+        if not out:
+            raise RuntimeError("OKX tickers empty")
+        return out
+
+    async def futures_tickers(self) -> list[dict]:
+        """সব Futures ticker Binance-আকারে (universe/gainers/losers-এর জন্য)।"""
+        try:
+            rows = await self._futures_tickers_bitget()
+            self._set_futures_source("bitget")
+            return rows
+        except Exception as exc:
+            _futures_err("bitget", exc)
+            rows = await self._futures_tickers_okx()
+            self._set_futures_source("okx")
+            return rows
+
+    async def _futures_klines_bitget(self, symbol: str, interval: str, limit: int):
+        rows = await self._get_bitget(
+            "/api/v2/mix/market/candles",
+            {
+                "symbol": symbol,
+                "productType": "USDT-FUTURES",
+                "granularity": _BITGET_GRANULARITY.get(interval, "5m"),
+                "limit": limit,
+            },
+        )
+        if not rows:
+            raise RuntimeError(f"Bitget candles empty for {symbol}")
+        # Bitget পুরোনো → নতুন ক্রমে দেয়; [ts,o,h,l,c,baseVol,quoteVol]
+        return [
+            _normalize_candle(r[0], r[1], r[2], r[3], r[4], r[5], r[6], interval)
+            for r in rows
+        ]
+
+    async def _futures_klines_okx(self, symbol: str, interval: str, limit: int):
+        rows = await self._get_okx(
+            "/api/v5/market/candles",
+            {
+                "instId": _okx_inst_id(symbol),
+                "bar": _OKX_BAR.get(interval, "5m"),
+                # OKX একবারে সর্বোচ্চ 300টা দেয়
+                "limit": min(limit, 300),
+            },
+        )
+        if not rows:
+            raise RuntimeError(f"OKX candles empty for {symbol}")
+        # OKX নতুন → পুরোনো ক্রমে দেয়; [ts,o,h,l,c,vol,volCcy,volCcyQuote,confirm]
+        return [
+            _normalize_candle(r[0], r[1], r[2], r[3], r[4], r[6], r[7], interval)
+            for r in reversed(rows)
+        ]
+
+    async def _futures_klines(self, symbol: str, interval: str, limit: int):
+        try:
+            rows = await self._futures_klines_bitget(symbol, interval, limit)
+            self._set_futures_source("bitget", symbol)
+            return rows
+        except Exception as exc:
+            _futures_err("bitget", exc)
+            try:
+                rows = await self._futures_klines_okx(symbol, interval, limit)
+            except Exception as okx_exc:
+                _futures_err("okx", okx_exc)
+                raise
+            self._set_futures_source("okx", symbol)
+            return rows
+
+    async def _futures_deep_bitget(self, symbol: str, interval: str):
+        period = interval if interval in ("5m", "15m") else "5m"
+        base = {"symbol": symbol, "productType": "USDT-FUTURES"}
+        depth_raw, funding_raw, oi_raw, ls_raw = await asyncio.gather(
+            self._get_bitget(
+                "/api/v2/mix/market/merge-depth",
+                {**base, "precision": "scale0", "limit": 20},
+            ),
+            self._get_bitget("/api/v2/mix/market/current-fund-rate", base),
+            self._get_bitget("/api/v2/mix/market/open-interest", base),
+            self._get_bitget(
+                "/api/v2/mix/market/account-long-short",
+                {**base, "period": period},
+            ),
+            return_exceptions=True,
+        )
+        # depth/funding/OI অপরিহার্য; long-short না এলে neutral 1.0
+        for part in (depth_raw, funding_raw, oi_raw):
+            if isinstance(part, Exception):
+                raise part
+        depth = {
+            "bids": [[str(p), str(q)] for p, q in (depth_raw.get("bids") or [])[:20]],
+            "asks": [[str(p), str(q)] for p, q in (depth_raw.get("asks") or [])[:20]],
+        }
+        funding = _safe_num((funding_raw or [{}])[0].get("fundingRate"))
+        oi_list = (oi_raw or {}).get("openInterestList") or [{}]
+        oi_value = _safe_num(oi_list[0].get("size"))
+        long_short = 1.0
+        if isinstance(ls_raw, list) and ls_raw:
+            # তালিকার শেষটা সবচেয়ে নতুন
+            long_short = _safe_num(ls_raw[-1].get("longShortAccountRatio"), 1.0) or 1.0
+        return depth, funding, oi_value, long_short
+
+    async def _futures_deep_okx(self, symbol: str):
+        inst = _okx_inst_id(symbol)
+        depth_raw, funding_raw, oi_raw = await asyncio.gather(
+            self._get_okx("/api/v5/market/books", {"instId": inst, "sz": 20}),
+            self._get_okx("/api/v5/public/funding-rate", {"instId": inst}),
+            self._get_okx(
+                "/api/v5/public/open-interest",
+                {"instType": "SWAP", "instId": inst},
+            ),
+            return_exceptions=True,
+        )
+        for part in (depth_raw, funding_raw, oi_raw):
+            if isinstance(part, Exception):
+                raise part
+        book = (depth_raw or [{}])[0]
+        depth = {
+            "bids": [[str(r[0]), str(r[1])] for r in (book.get("bids") or [])[:20]],
+            "asks": [[str(r[0]), str(r[1])] for r in (book.get("asks") or [])[:20]],
+        }
+        funding = _safe_num((funding_raw or [{}])[0].get("fundingRate"))
+        # oiCcy = বেস কয়েনে open interest
+        oi_value = _safe_num((oi_raw or [{}])[0].get("oiCcy"))
+        # OKX fallback-এ long/short নেওয়া হয় না — neutral 1.0
+        return depth, funding, oi_value, 1.0
+
+    async def _futures_deep_data(self, symbol: str, interval: str):
+        """Binance deep_data-র আকারে ফেরত: (depth, oi_hist, premium, ls, taker)।
+
+        funding/OI/order book/long-short আসল মান; taker ratio Bitget/OKX
+        public থেকে পাওয়া যায় না বলে neutral 1.0 (score-এ দিক দেয় না)।
+        OI % বদল মেমোরি ক্যাশের আগের snapshot-এর সঙ্গে।
+        """
+        try:
+            depth, funding, oi_value, long_short = await self._futures_deep_bitget(
+                symbol, interval
+            )
+            source = "bitget"
+        except Exception as exc:
+            _futures_err("bitget", exc)
+            try:
+                depth, funding, oi_value, long_short = await self._futures_deep_okx(symbol)
+            except Exception as okx_exc:
+                _futures_err("okx", okx_exc)
+                # দুটোই ব্যর্থ — analyze_symbol PARTIAL দেখাবে
+                return (okx_exc, [], {}, [], [])
+            source = "okx"
+        self._set_futures_source(source, symbol)
+        baseline = _oi_baseline(source, symbol, oi_value)
+        oi_hist = [
+            {"sumOpenInterest": baseline, "sumOpenInterestValue": baseline},
+            {"sumOpenInterest": oi_value, "sumOpenInterestValue": oi_value},
+        ]
+        return (
+            depth,
+            oi_hist,
+            {"lastFundingRate": funding},
+            [{"longShortRatio": long_short}],
+            [{"buySellRatio": 1.0}],
+        )
+
     async def universe(self, limit: int = 100) -> list[str]:
+        if self.market == "futures":
+            return await self._futures_universe(limit)
         now = time.time()
         if (
             _universe_cache["symbols"]
@@ -109,8 +475,36 @@ class BinancePublic:
             symbols = symbols[:limit]
         return symbols
 
+    async def _futures_universe(self, limit: int = 100) -> list[str]:
+        """Bitget USDT-Futures কয়েন quoteVolume অনুযায়ী (VVV-র মতো
+        শুধু-Futures কয়েনসহ); Bitget ব্যর্থ হলে OKX SWAP তালিকা।"""
+        now = time.time()
+        cache = _futures_universe_cache
+        if (
+            cache["symbols"]
+            and now - cache["ts"] < CONFIG.universe_cache_sec
+            and limit > 0
+            and limit <= len(cache["symbols"])
+        ):
+            if cache.get("source"):
+                self.futures_source = cache["source"]
+            return cache["symbols"][:limit]
+        tickers = await self.futures_tickers()
+        liquid = [t for t in tickers if t["quoteVolume"] > 0 and t["lastPrice"] > 0]
+        liquid.sort(key=lambda t: t["quoteVolume"], reverse=True)
+        symbols = [t["symbol"] for t in liquid]
+        cache["ts"] = now
+        cache["symbols"] = symbols
+        cache["source"] = self.futures_source
+        _futures_state["universe_symbols"] = len(symbols)
+        if limit > 0:
+            symbols = symbols[:limit]
+        return symbols
+
     async def klines(self, symbol: str, interval: str, limit: int | None = None):
         limit = limit or CONFIG.kline_limit
+        if self.market == "futures":
+            return await self._futures_klines(symbol, interval, limit)
         params = {"symbol": symbol, "interval": interval, "limit": limit}
         if self.mode != "spot-mirror":
             try:
@@ -122,6 +516,8 @@ class BinancePublic:
         return await self.get_spot("/api/v3/klines", params)
 
     async def deep_data(self, symbol: str, interval: str):
+        if self.market == "futures":
+            return await self._futures_deep_data(symbol, interval)
         if self.mode == "spot-mirror":
             # Spot-এ funding/OI/long-short/taker নেই — neutral মান, score চলবে
             try:
@@ -168,9 +564,12 @@ class BinancePublic:
     async def daily_age_days(self, symbol: str, cap: int = 31):
         """দৈনিক candle সংখ্যা দিয়ে বয়স আন্দাজ (cap-এর বেশি হলে পুরোনো)।"""
         try:
-            rows = await self.get_spot(
-                "/api/v3/klines", {"symbol": symbol, "interval": "1d", "limit": cap}
-            )
+            if self.market == "futures":
+                rows = await self._futures_klines(symbol, "1d", cap)
+            else:
+                rows = await self.get_spot(
+                    "/api/v3/klines", {"symbol": symbol, "interval": "1d", "limit": cap}
+                )
             return len(rows)
         except Exception:
             return None
@@ -186,6 +585,9 @@ def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
     book_imbalance = (bid_qty - ask_qty) / (bid_qty + ask_qty) if bid_qty + ask_qty else 0.0
 
     oi_change = 0.0
+    open_interest = 0.0
+    if isinstance(oi_hist, list) and oi_hist:
+        open_interest = _safe_num(oi_hist[-1].get("sumOpenInterest"))
     if isinstance(oi_hist, list) and len(oi_hist) >= 2:
         old = _safe_num(oi_hist[-2].get("sumOpenInterestValue"))
         new = _safe_num(oi_hist[-1].get("sumOpenInterestValue"))
@@ -254,6 +656,7 @@ def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
     components["_diag"] = {
         "book_imbalance": book_imbalance,
         "oi_change": oi_change,
+        "open_interest": open_interest,
         "funding": funding,
         "long_ratio": long_ratio,
         "taker_buy_sell": taker_buy_sell,
@@ -294,7 +697,10 @@ async def analyze_symbol(
                     "score": 0,
                     "reason": "Incomplete market data: " + ", ".join(missing),
                     "data_status": "PARTIAL",
-                    "data_source": api.data_source,
+                    "market": api.market,
+                    "open_interest": 0.0,
+                    "funding_rate": 0.0,
+                    "data_source": api.data_source_for(symbol),
                 }
 
             components = _score_components(primary, feats, tuple(deep))
@@ -351,8 +757,10 @@ async def analyze_symbol(
                 "adx": round(primary.get("adx", 0), 2),
                 "volume_ratio": round(primary["volume_ratio"], 2),
                 "order_book_imbalance": round(diag["book_imbalance"], 3),
+                "open_interest": diag.get("open_interest", 0.0),
                 "open_interest_change_pct": round(diag["oi_change"], 3),
                 "funding_rate": diag["funding"],
+                "market": api.market,
                 "long_short_ratio": diag["long_ratio"],
                 "taker_buy_sell_ratio": diag["taker_buy_sell"],
                 "price_vs_vwap_pct": round(primary.get("price_vs_vwap_pct", 0), 3),
@@ -384,9 +792,9 @@ async def analyze_symbol(
                 "breakout": primary.get("breakout", 0),
                 "ml_probability": None,
                 "data_status": "COMPLETE",
-                "data_source": api.data_source,
+                "data_source": api.data_source_for(symbol),
                 "candle_policy": "closed candles only",
-                "engine_version": "3.0.0",
+                "engine_version": ENGINE_VERSION,
             }
         except Exception as exc:
             return {
@@ -395,5 +803,8 @@ async def analyze_symbol(
                 "score": 0,
                 "reason": f"Scan error: {type(exc).__name__}: {exc}",
                 "data_status": "ERROR",
-                "data_source": api.data_source,
+                "market": api.market,
+                "open_interest": 0.0,
+                "funding_rate": 0.0,
+                "data_source": api.data_source_for(symbol),
             }
