@@ -1,0 +1,273 @@
+"""CYBER SHR 1K Signal Engine V3 — public market data analysis."""
+from __future__ import annotations
+import asyncio
+import time
+from typing import Any
+
+import httpx
+
+from config import CONFIG
+from indicators import candle_features
+
+BASE = "https://fapi.binance.com"
+INTERVALS = ("1m", "3m", "5m", "15m")
+
+# Simple in-memory universe cache
+_universe_cache: dict[str, Any] = {"ts": 0.0, "symbols": []}
+
+
+def _safe_num(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class BinancePublic:
+    def __init__(self, client: httpx.AsyncClient):
+        self.client = client
+
+    async def get(self, path: str, params: dict | None = None):
+        response = await self.client.get(BASE + path, params=params, timeout=15)
+        response.raise_for_status()
+        return response.json()
+
+    async def universe(self, limit: int = 100) -> list[str]:
+        now = time.time()
+        if (
+            _universe_cache["symbols"]
+            and now - _universe_cache["ts"] < CONFIG.universe_cache_sec
+            and limit > 0
+            and limit <= len(_universe_cache["symbols"])
+        ):
+            return _universe_cache["symbols"][:limit]
+
+        info, tickers = await asyncio.gather(
+            self.get("/fapi/v1/exchangeInfo"),
+            self.get("/fapi/v1/ticker/24hr"),
+        )
+        eligible = {
+            x["symbol"]
+            for x in info["symbols"]
+            if x.get("status") == "TRADING"
+            and x.get("quoteAsset") == "USDT"
+            and x.get("contractType") == "PERPETUAL"
+        }
+        liquid = [x for x in tickers if x.get("symbol") in eligible]
+        liquid.sort(key=lambda x: float(x.get("quoteVolume", 0)), reverse=True)
+        symbols = [x["symbol"] for x in liquid]
+        _universe_cache["ts"] = now
+        _universe_cache["symbols"] = symbols
+        if limit > 0:
+            symbols = symbols[:limit]
+        return symbols
+
+    async def klines(self, symbol: str, interval: str, limit: int | None = None):
+        limit = limit or CONFIG.kline_limit
+        return await self.get(
+            "/fapi/v1/klines",
+            {"symbol": symbol, "interval": interval, "limit": limit},
+        )
+
+    async def deep_data(self, symbol: str, interval: str):
+        calls = await asyncio.gather(
+            self.get("/fapi/v1/depth", {"symbol": symbol, "limit": 20}),
+            self.get(
+                "/futures/data/openInterestHist",
+                {"symbol": symbol, "period": interval, "limit": 2},
+            ),
+            self.get("/fapi/v1/premiumIndex", {"symbol": symbol}),
+            self.get(
+                "/futures/data/globalLongShortAccountRatio",
+                {"symbol": symbol, "period": interval, "limit": 1},
+            ),
+            self.get(
+                "/futures/data/takerlongshortRatio",
+                {"symbol": symbol, "period": interval, "limit": 1},
+            ),
+            return_exceptions=True,
+        )
+        return calls
+
+
+def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
+    """Return {name: (direction in {-1,0,1}, weight)} plus _diag."""
+    cfg = CONFIG
+    depth, oi_hist, premium, ls_ratio, taker_ratio = deep_parts
+
+    bid_qty = sum(_safe_num(x[1]) for x in depth.get("bids", []))
+    ask_qty = sum(_safe_num(x[1]) for x in depth.get("asks", []))
+    book_imbalance = (bid_qty - ask_qty) / (bid_qty + ask_qty) if bid_qty + ask_qty else 0.0
+
+    oi_change = 0.0
+    if isinstance(oi_hist, list) and len(oi_hist) >= 2:
+        old = _safe_num(oi_hist[-2].get("sumOpenInterestValue"))
+        new = _safe_num(oi_hist[-1].get("sumOpenInterestValue"))
+        oi_change = ((new - old) / old * 100) if old else 0.0
+
+    funding = _safe_num(premium.get("lastFundingRate")) if isinstance(premium, dict) else 0.0
+    long_ratio = (
+        _safe_num(ls_ratio[-1].get("longShortRatio"))
+        if isinstance(ls_ratio, list) and ls_ratio
+        else 1.0
+    )
+    taker_buy_sell = (
+        _safe_num(taker_ratio[-1].get("buySellRatio"))
+        if isinstance(taker_ratio, list) and taker_ratio
+        else 1.0
+    )
+
+    trend_dir = int(primary["trend"])
+    mtf_votes = sum(feats[tf]["trend"] for tf in INTERVALS)
+    mtf_dir = 1 if mtf_votes >= 2 else (-1 if mtf_votes <= -2 else 0)
+    mom_dir = int(primary["momentum"])
+
+    volume_dir = 0
+    if primary["volume_ratio"] >= cfg.volume_spike:
+        if primary["taker_buy_ratio"] > cfg.taker_buy_bull:
+            volume_dir = 1
+        elif primary["taker_buy_ratio"] < cfg.taker_buy_bear:
+            volume_dir = -1
+
+    book_dir = (
+        1 if book_imbalance > cfg.book_imbalance else (-1 if book_imbalance < -cfg.book_imbalance else 0)
+    )
+    oi_dir = 0
+    if oi_change > cfg.oi_change_pct:
+        if primary["close"] > primary["ema21"]:
+            oi_dir = 1
+        elif primary["close"] < primary["ema21"]:
+            oi_dir = -1
+
+    funding_dir = -1 if funding > cfg.funding_extreme else (1 if funding < -cfg.funding_extreme else 0)
+    taker_dir = (
+        1
+        if taker_buy_sell > cfg.taker_ratio_bull
+        else (-1 if taker_buy_sell < cfg.taker_ratio_bear else 0)
+    )
+    breakout_dir = int(primary["breakout"])
+
+    adx_dir = 0
+    if primary.get("adx", 0) >= cfg.adx_trend_min:
+        adx_dir = trend_dir
+
+    risk_ok = 1 if cfg.min_atr_pct <= primary["atr_pct"] <= cfg.max_atr_pct else 0
+
+    components = {
+        "trend": (trend_dir, cfg.weight_trend),
+        "momentum": (mom_dir, cfg.weight_momentum),
+        "volume_delta": (volume_dir if volume_dir else taker_dir, cfg.weight_volume),
+        "order_book": (book_dir, cfg.weight_order_book),
+        "open_interest": (oi_dir, cfg.weight_open_interest),
+        "funding": (funding_dir, cfg.weight_funding),
+        "multi_timeframe": (mtf_dir, cfg.weight_mtf),
+        "breakout": (breakout_dir, cfg.weight_breakout),
+        "adx": (adx_dir, cfg.weight_adx),
+        "risk_filter": (risk_ok, cfg.weight_risk),
+    }
+    components["_diag"] = {
+        "book_imbalance": book_imbalance,
+        "oi_change": oi_change,
+        "funding": funding,
+        "long_ratio": long_ratio,
+        "taker_buy_sell": taker_buy_sell,
+        "mtf_votes": mtf_votes,
+    }
+    return components
+
+
+async def analyze_symbol(
+    api: BinancePublic,
+    symbol: str,
+    interval: str,
+    sem: asyncio.Semaphore,
+) -> dict[str, Any]:
+    async with sem:
+        try:
+            kline_sets = await asyncio.gather(
+                *(api.klines(symbol, tf) for tf in INTERVALS)
+            )
+            feats = {
+                tf: candle_features(rows) for tf, rows in zip(INTERVALS, kline_sets)
+            }
+            primary = feats[interval]
+            deep = await api.deep_data(symbol, interval)
+
+            missing = [
+                name
+                for name, val in zip(
+                    ("order_book", "open_interest", "funding", "long_short", "taker_ratio"),
+                    deep,
+                )
+                if isinstance(val, Exception)
+            ]
+            if missing:
+                return {
+                    "symbol": symbol,
+                    "signal": "WAIT",
+                    "score": 0,
+                    "reason": "Incomplete market data: " + ", ".join(missing),
+                    "data_status": "PARTIAL",
+                }
+
+            components = _score_components(primary, feats, tuple(deep))
+            diag = components.pop("_diag")
+
+            long_points = sum(w for d, w in components.values() if d > 0)
+            short_points = sum(w for d, w in components.values() if d < 0)
+            direction = "BUY" if long_points >= short_points else "SELL"
+            score = max(long_points, short_points)
+            target = 1 if direction == "BUY" else -1
+            aligned = sum(1 for d, _ in components.values() if d == target)
+
+            mtf_ok = (not CONFIG.require_mtf) or (
+                components["multi_timeframe"][0] == target
+            )
+            signal = (
+                direction
+                if score >= CONFIG.min_score
+                and aligned >= CONFIG.min_aligned
+                and mtf_ok
+                else "WAIT"
+            )
+            reason = (
+                "Confirmed multi-factor alignment"
+                if signal != "WAIT"
+                else "Confirmation threshold not met"
+            )
+
+            return {
+                "symbol": symbol,
+                "signal": signal,
+                "directional_bias": direction,
+                "score": score,
+                "score_is_probability": False,
+                "aligned_factors": aligned,
+                "price": primary["close"],
+                "rsi": round(primary["rsi"], 2),
+                "atr_pct": round(primary["atr_pct"], 3),
+                "adx": round(primary.get("adx", 0), 2),
+                "volume_ratio": round(primary["volume_ratio"], 2),
+                "order_book_imbalance": round(diag["book_imbalance"], 3),
+                "open_interest_change_pct": round(diag["oi_change"], 3),
+                "funding_rate": diag["funding"],
+                "long_short_ratio": diag["long_ratio"],
+                "taker_buy_sell_ratio": diag["taker_buy_sell"],
+                "price_vs_vwap_pct": round(primary.get("price_vs_vwap_pct", 0), 3),
+                "timeframe_trend": {tf: feats[tf]["trend"] for tf in INTERVALS},
+                "component_scores": {
+                    k: {"dir": d, "weight": w} for k, (d, w) in components.items()
+                },
+                "reason": reason,
+                "data_status": "COMPLETE",
+                "candle_policy": "closed candles only",
+                "engine_version": "3.0.0",
+            }
+        except Exception as exc:
+            return {
+                "symbol": symbol,
+                "signal": "WAIT",
+                "score": 0,
+                "reason": f"Scan error: {type(exc).__name__}: {exc}",
+                "data_status": "ERROR",
+            }

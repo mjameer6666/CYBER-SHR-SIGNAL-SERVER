@@ -1,0 +1,198 @@
+"""Technical indicators used by the signal engine."""
+from __future__ import annotations
+import math
+from typing import Any
+
+
+def ema(values: list[float], period: int) -> float:
+    if len(values) < period:
+        return float("nan")
+    alpha = 2.0 / (period + 1)
+    out = sum(values[:period]) / period
+    for x in values[period:]:
+        out = alpha * x + (1 - alpha) * out
+    return out
+
+
+def ema_series(values: list[float], period: int) -> list[float]:
+    if len(values) < period:
+        return []
+    alpha = 2.0 / (period + 1)
+    out = [sum(values[:period]) / period]
+    for x in values[period:]:
+        out.append(alpha * x + (1 - alpha) * out[-1])
+    return out
+
+
+def rsi(values: list[float], period: int = 14) -> float:
+    if len(values) <= period:
+        return 50.0
+    gains, losses = [], []
+    for a, b in zip(values[-period - 1 : -1], values[-period:]):
+        d = b - a
+        gains.append(max(d, 0.0))
+        losses.append(max(-d, 0.0))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    if avg_loss == 0:
+        return 100.0 if avg_gain else 50.0
+    rs = avg_gain / avg_loss
+    return 100 - 100 / (1 + rs)
+
+
+def atr_pct(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float:
+    if len(closes) < period + 1 or closes[-1] == 0:
+        return 0.0
+    trs = []
+    for i in range(1, len(closes)):
+        trs.append(
+            max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
+        )
+    return (sum(trs[-period:]) / period) / closes[-1] * 100
+
+
+def adx(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    period: int = 14,
+) -> float:
+    """Average Directional Index (trend strength, not direction)."""
+    n = len(closes)
+    if n < period + 2:
+        return 0.0
+    plus_dm, minus_dm, tr_list = [], [], []
+    for i in range(1, n):
+        up = highs[i] - highs[i - 1]
+        down = lows[i - 1] - lows[i]
+        plus_dm.append(up if up > down and up > 0 else 0.0)
+        minus_dm.append(down if down > up and down > 0 else 0.0)
+        tr_list.append(
+            max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
+        )
+
+    def wilder_smooth(arr: list[float], p: int) -> list[float]:
+        if len(arr) < p:
+            return []
+        s = [sum(arr[:p])]
+        for x in arr[p:]:
+            s.append(s[-1] - s[-1] / p + x)
+        return s
+
+    atr_s = wilder_smooth(tr_list, period)
+    plus_s = wilder_smooth(plus_dm, period)
+    minus_s = wilder_smooth(minus_dm, period)
+    if not atr_s or not plus_s or not minus_s:
+        return 0.0
+    dx_list = []
+    for a, p, m in zip(atr_s, plus_s, minus_s):
+        if a == 0:
+            dx_list.append(0.0)
+            continue
+        plus_di = 100 * p / a
+        minus_di = 100 * m / a
+        denom = plus_di + minus_di
+        dx_list.append(0.0 if denom == 0 else abs(plus_di - minus_di) / denom * 100)
+    if len(dx_list) < period:
+        return dx_list[-1] if dx_list else 0.0
+    return sum(dx_list[-period:]) / period
+
+
+def macd_hist(closes: list[float]) -> float:
+    if len(closes) < 35:
+        return 0.0
+    series = []
+    for i in range(26, len(closes) + 1):
+        seg = closes[:i]
+        series.append(ema(seg, 12) - ema(seg, 26))
+    if len(series) < 9:
+        return series[-1] if series else 0.0
+    signal = ema(series, 9)
+    return series[-1] - signal
+
+
+def vwap_from_klines(highs, lows, closes, qvols) -> float:
+    """Approximate session VWAP from recent closed candles (quote-volume weighted)."""
+    if not closes:
+        return float("nan")
+    typical = [(h + l + c) / 3 for h, l, c in zip(highs, lows, closes)]
+    num = sum(t * q for t, q in zip(typical, qvols))
+    den = sum(qvols)
+    return num / den if den else closes[-1]
+
+
+def candle_features(rows: list[list[Any]], now_ms: int | None = None) -> dict[str, float]:
+    """Extract features from kline rows. Uses only fully closed candles."""
+    import time
+
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    closed = [r for r in rows if int(r[6]) < now_ms]
+    if len(closed) < 40:
+        raise ValueError("Not enough closed candles")
+
+    opens = [float(r[1]) for r in closed]
+    highs = [float(r[2]) for r in closed]
+    lows = [float(r[3]) for r in closed]
+    closes = [float(r[4]) for r in closed]
+    vols = [float(r[5]) for r in closed]
+    qvols = [float(r[7]) for r in closed]
+    taker_buy_quote = [float(r[10]) for r in closed]
+
+    ema9 = ema(closes, 9)
+    ema21 = ema(closes, 21)
+    ema50 = ema(closes, 50)
+    rsi_v = rsi(closes)
+    hist = macd_hist(closes)
+    atr = atr_pct(highs, lows, closes)
+    adx_v = adx(highs, lows, closes)
+    vwap = vwap_from_klines(highs[-30:], lows[-30:], closes[-30:], qvols[-30:])
+
+    avg_vol = sum(vols[-21:-1]) / 20 if len(vols) >= 21 else sum(vols[:-1]) / max(len(vols) - 1, 1)
+    vol_ratio = vols[-1] / avg_vol if avg_vol else 0.0
+    taker_ratio = taker_buy_quote[-1] / qvols[-1] if qvols[-1] else 0.5
+
+    recent_high = max(highs[-21:-1])
+    recent_low = min(lows[-21:-1])
+    breakout = 1.0 if closes[-1] > recent_high else (-1.0 if closes[-1] < recent_low else 0.0)
+
+    price_vs_vwap = 0.0
+    if not math.isnan(vwap) and vwap:
+        price_vs_vwap = (closes[-1] - vwap) / vwap * 100
+
+    trend = 1.0 if ema9 > ema21 > ema50 else (-1.0 if ema9 < ema21 < ema50 else 0.0)
+    momentum = (
+        1.0
+        if rsi_v >= 55 and hist > 0
+        else (-1.0 if rsi_v <= 45 and hist < 0 else 0.0)
+    )
+
+    return {
+        "close": closes[-1],
+        "ema9": ema9,
+        "ema21": ema21,
+        "ema50": ema50,
+        "rsi": rsi_v,
+        "macd_hist": hist,
+        "volume_ratio": vol_ratio,
+        "taker_buy_ratio": taker_ratio,
+        "atr_pct": atr,
+        "adx": adx_v,
+        "vwap": vwap,
+        "price_vs_vwap_pct": price_vs_vwap,
+        "breakout": breakout,
+        "trend": trend,
+        "momentum": momentum,
+        "opens": opens,
+        "highs": highs,
+        "lows": lows,
+        "closes": closes,
+    }
