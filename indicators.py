@@ -175,8 +175,23 @@ def candle_features(rows: list[list[Any]], now_ms: int | None = None) -> dict[st
         else (-1.0 if rsi_v <= 45 and hist < 0 else 0.0)
     )
 
+    body = abs(closes[-1] - opens[-1])
+    rng = max(highs[-1] - lows[-1], 1e-12)
     return {
         "close": closes[-1],
+        "closes_tail": closes[-40:],
+        "ema9_dist_pct": (closes[-1] - ema9) / closes[-1] * 100 if closes[-1] else 0.0,
+        "ema21_dist_pct": (closes[-1] - ema21) / closes[-1] * 100 if closes[-1] else 0.0,
+        "ema50_dist_pct": (closes[-1] - ema50) / closes[-1] * 100 if closes[-1] and ema50 == ema50 else 0.0,
+        "macd_hist_pct": hist / closes[-1] * 100 if closes[-1] else 0.0,
+        "return_1_pct": (closes[-1] / closes[-2] - 1) * 100 if len(closes) > 1 and closes[-2] else 0.0,
+        "return_4_pct": (closes[-1] / closes[-5] - 1) * 100 if len(closes) > 4 and closes[-5] else 0.0,
+        "return_12_pct": (closes[-1] / closes[-13] - 1) * 100 if len(closes) > 12 and closes[-13] else 0.0,
+        "body_pct": body / closes[-1] * 100 if closes[-1] else 0.0,
+        "upper_wick_ratio": (highs[-1] - max(opens[-1], closes[-1])) / rng,
+        "lower_wick_ratio": (min(opens[-1], closes[-1]) - lows[-1]) / rng,
+        "range_pct": rng / closes[-1] * 100 if closes[-1] else 0.0,
+        "candle_dir": 1.0 if closes[-1] >= opens[-1] else -1.0,
         "ema9": ema9,
         "ema21": ema21,
         "ema50": ema50,

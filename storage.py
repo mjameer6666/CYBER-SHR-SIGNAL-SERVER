@@ -228,3 +228,52 @@ def stats_summary(db_path: str | None = None) -> dict[str, Any]:
         }
     finally:
         conn.close()
+
+
+def daily_report(db_path: str | None = None) -> dict[str, Any]:
+    """আজকের (Asia/Dhaka) সিগন্যাল ও paper ফলাফল।"""
+    from datetime import datetime, timedelta, timezone
+
+    dhaka = timezone(timedelta(hours=6))
+    now = datetime.now(dhaka)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_ms = int(start.timestamp() * 1000)
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT signal, COUNT(*) c FROM signals WHERE generated_at>=? GROUP BY signal",
+            (start_ms,),
+        ).fetchall()
+        by = {r["signal"]: r["c"] for r in rows}
+        strong = conn.execute(
+            "SELECT COUNT(*) FROM signals WHERE generated_at>=? AND signal IN ('BUY','SELL') AND score>=70",
+            (start_ms,),
+        ).fetchone()[0]
+        trades = []
+        try:
+            trades = conn.execute(
+                "SELECT pnl FROM paper_trades WHERE closed_at>=?", (start_ms,)
+            ).fetchall()
+        except Exception:
+            trades = []
+        pnls = [float(r[0] or 0) for r in trades]
+        return {
+            "date": now.strftime("%Y-%m-%d"),
+            "timezone": "Asia/Dhaka",
+            "signals": {
+                "total": sum(by.values()),
+                "buy": by.get("BUY", 0),
+                "sell": by.get("SELL", 0),
+                "wait": by.get("WAIT", 0),
+                "strong": strong,
+            },
+            "paper_today": {
+                "closed_today": len(pnls),
+                "wins": sum(1 for x in pnls if x > 0),
+                "losses": sum(1 for x in pnls if x <= 0),
+                "pnl_today": round(sum(pnls), 2),
+            },
+            "note": "সার্ভার restart হলে হিসাব মুছে যেতে পারে (ফ্রি ডিস্ক নেই)। Paper ফল লাভের নিশ্চয়তা নয়।",
+        }
+    finally:
+        conn.close()

@@ -11,7 +11,7 @@ import httpx
 
 from config import CONFIG
 from engine import BinancePublic, analyze_symbol, INTERVALS, get_data_source
-from storage import init_db, save_scan, query_history, export_csv, purge_old, stats_summary
+from storage import init_db, save_scan, query_history, export_csv, purge_old, stats_summary, daily_report
 from backtest import run_backtest, run_multi_symbol_backtest, parameter_sweep
 from paper_ledger import (
     init_paper_tables,
@@ -22,6 +22,10 @@ from paper_ledger import (
     close_position,
     mark_to_market,
     reset_account,
+    get_auto_enabled,
+    set_auto_enabled,
+    paper_stats,
+    auto_trade_from_scan,
 )
 from notify import start_worker, stop_worker, enqueue_signal_alerts, get_history as notify_history, enqueue_custom
 from ws_feed import FEED
@@ -29,6 +33,7 @@ from ml_model import (
     init_feature_store,
     store_features,
     train_model,
+    train_historical,
     predict_proba,
     feature_stats,
 )
@@ -58,7 +63,7 @@ app = FastAPI(
         "History, backtest sweep, WebSocket live klines, paper ledger, "
         "notifications, and optional ML. No exchange keys, no real orders."
     ),
-    version="4.0.0",
+    version="4.3.0",
     lifespan=lifespan,
 )
 
@@ -69,7 +74,7 @@ async def health():
     return {
         "status": "ok",
         "service": "CYBER SHR 1K",
-        "version": "4.0.0",
+        "version": "4.3.0",
         "data_source": get_data_source(),
         "history": stats_summary(),
         "paper": get_account(),
@@ -77,6 +82,7 @@ async def health():
         "ws": FEED.snapshot(),
         "config": {
             "min_score": CONFIG.min_score,
+            "strong_score": CONFIG.strong_score,
             "min_aligned": CONFIG.min_aligned,
             "require_mtf": CONFIG.require_mtf,
             "stale_data_sec": CONFIG.stale_data_sec,
@@ -132,6 +138,19 @@ async def scan(
         except Exception:
             features_stored = 0
 
+    # ML অনুমান প্রতিটা কার্ডে (মডেল থাকলে)
+    for r in results:
+        if r.get("data_status") == "COMPLETE":
+            ml = predict_proba(r)
+            r["ml_probability"] = ml.get("p_buy") if ml.get("ok") else None
+
+    # Paper অটো-ট্রেড: BUY/SELL এলে নিজে paper entry, SL/TP-তে বন্ধ
+    paper_auto = {"enabled": get_auto_enabled(), "opened": [], "closed": []}
+    try:
+        paper_auto = auto_trade_from_scan(results)
+    except Exception:
+        pass
+
     notified = 0
     if notify:
         try:
@@ -150,9 +169,10 @@ async def scan(
         "run_id": run_id,
         "features_stored": features_stored,
         "notifications_queued": notified,
+        "paper_auto": paper_auto,
         "results": results,
         "notice": notice,
-        "engine_version": "4.0.0",
+        "engine_version": "4.3.0",
         "data_source": api.data_source,
     }
 
@@ -175,6 +195,7 @@ async def signal(symbol: str, interval: str = Query("5m", pattern="^(1m|3m|5m|15
     ml = predict_proba(result)
     if ml.get("ok"):
         result["ml"] = ml
+        result["ml_probability"] = ml.get("p_buy")
     return result
 
 
@@ -212,13 +233,14 @@ async def stats():
 async def get_config():
     return {
         "min_score": CONFIG.min_score,
+            "strong_score": CONFIG.strong_score,
         "min_aligned": CONFIG.min_aligned,
         "require_mtf": CONFIG.require_mtf,
         "intervals": list(INTERVALS),
         "paper_sl_pct": CONFIG.paper_sl_pct,
         "paper_tp_pct": CONFIG.paper_tp_pct,
         "stale_data_sec": CONFIG.stale_data_sec,
-        "engine_version": "4.0.0",
+        "engine_version": "4.3.0",
     }
 
 
@@ -463,7 +485,9 @@ async def ml_stats():
 
 @app.post("/ml/train")
 async def ml_train():
-    return train_model()
+    """ঐতিহাসিক klines থেকে হাজার হাজার নমুনা বানিয়ে walk-forward ট্রেনিং।"""
+    api = BinancePublic(app.state.http)
+    return await train_historical(api)
 
 
 @app.get("/ml/predict/{symbol}")
@@ -473,3 +497,100 @@ async def ml_predict(symbol: str, interval: str = Query("5m", pattern="^(1m|3m|5
     result = await analyze_symbol(api, symbol, interval, asyncio.Semaphore(1))
     pred = predict_proba(result)
     return {"symbol": symbol, "signal_engine": result, "ml": pred}
+
+
+# ---------- বাজার: gainers/losers/নতুন কয়েন ----------
+_market_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+@app.get("/market/overview")
+async def market_overview():
+    """Top Gainers/Losers (২৪ঘণ্টা) + নতুন কয়েন (দৈনিক candle বয়স দিয়ে)।"""
+    now = time.time()
+    if _market_cache["data"] and now - _market_cache["ts"] < 600:
+        return _market_cache["data"]
+    api = BinancePublic(app.state.http)
+    try:
+        tickers = await api.spot_tickers()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Binance ticker failed: {type(exc).__name__}")
+
+    def row(t):
+        return {
+            "symbol": t.get("symbol"),
+            "price": float(t.get("lastPrice") or 0),
+            "change_pct": round(float(t.get("priceChangePercent") or 0), 2),
+            "quote_volume": round(float(t.get("quoteVolume") or 0), 0),
+        }
+
+    # খুব কম volume-এর কয়েন বাদ (দাম নাড়ানো সহজ, ভুল ধারণা দেয়)
+    liquid = [t for t in tickers if float(t.get("quoteVolume") or 0) >= 1_000_000]
+    liquid.sort(key=lambda t: float(t.get("priceChangePercent") or 0), reverse=True)
+    gainers = [row(t) for t in liquid[:15]]
+    losers = [row(t) for t in liquid[-15:]][::-1]
+
+    # নতুন কয়েন: বেশি volume-এর প্রথম 150টার দৈনিক বয়স দেখা (cache ১০ মিনিট)
+    candidates = sorted(tickers, key=lambda t: float(t.get("quoteVolume") or 0), reverse=True)[:150]
+    sem = asyncio.Semaphore(10)
+
+    async def age_of(t):
+        async with sem:
+            age = await api.daily_age_days(t["symbol"], cap=31)
+            return t, age
+
+    aged = await asyncio.gather(*[age_of(t) for t in candidates])
+    new_coins = []
+    for t, age in aged:
+        if age is not None and age < 31:
+            r = row(t)
+            r["age_days"] = age
+            new_coins.append(r)
+    new_coins.sort(key=lambda x: x["age_days"])
+
+    data = {
+        "gainers": gainers,
+        "losers": losers,
+        "new_coins": new_coins[:20],
+        "data_source": "spot-mirror (funding/OI নেই)",
+        "note": (
+            "নতুন কয়েন মানে Binance Spot-এ দৈনিক candle ৩১ দিনের কম এমন কয়েন "
+            "(বেশি volume-এর প্রথম ১৫০টা যাচাই করা হয়, তাই একদম ছোট নতুন কয়েন বাদ পড়তে পারে)। "
+            "Gainers/Losers-এ ২৪ঘণ্টায় অন্তত ১০ লাখ USDT volume-এর কয়েনই আছে।"
+        ),
+        "generated_at": int(now * 1000),
+    }
+    _market_cache["ts"] = now
+    _market_cache["data"] = data
+    return data
+
+
+# ---------- paper অটো + দৈনিক রিপোর্ট ----------
+@app.get("/paper/auto")
+async def paper_auto_status():
+    return {
+        "enabled": get_auto_enabled(),
+        "account": get_account(),
+        "stats": paper_stats(),
+        "note": "Paper অটো-ট্রেড: scan-এ BUY/SELL এলে নিজে paper entry (ঝুঁকি 1%), SL/TP ছুঁলে বন্ধ। আসল order নয়।",
+    }
+
+
+@app.post("/paper/auto")
+async def paper_auto_set(enabled: int = Query(..., ge=0, le=1)):
+    set_auto_enabled(bool(enabled))
+    return await paper_auto_status()
+
+
+@app.get("/report/daily")
+async def report_daily():
+    rep = daily_report()
+    rep["paper"] = {
+        **rep.pop("paper_today"),
+        "open_positions": get_account().get("open_positions"),
+        "balance": get_account().get("balance"),
+        "equity": get_account().get("equity"),
+        "auto_enabled": get_auto_enabled(),
+        "all_time": paper_stats(),
+    }
+    rep["ml"] = feature_stats().get("model")
+    return rep

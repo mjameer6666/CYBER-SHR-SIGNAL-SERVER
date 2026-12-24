@@ -7,8 +7,9 @@ from dataclasses import dataclass
 @dataclass
 class EngineConfig:
     # Scoring thresholds
-    min_score: int = int(os.getenv("MIN_SCORE", "70"))
-    min_aligned: int = int(os.getenv("MIN_ALIGNED", "5"))
+    min_score: int = int(os.getenv("MIN_SCORE", "60"))
+    strong_score: int = int(os.getenv("STRONG_SCORE", "70"))
+    min_aligned: int = int(os.getenv("MIN_ALIGNED", "4"))
     require_mtf: bool = os.getenv("REQUIRE_MTF", "1") != "0"
 
     # Component weights
@@ -63,7 +64,7 @@ class EngineConfig:
 
     # Notifications (webhook URL optional)
     notify_webhook: str = os.getenv("NOTIFY_WEBHOOK", "")
-    notify_min_score: int = int(os.getenv("NOTIFY_MIN_SCORE", "75"))
+    notify_min_score: int = int(os.getenv("NOTIFY_MIN_SCORE", "70"))
 
     # ML
     model_dir: str = os.getenv("MODEL_DIR", "models")

@@ -151,6 +151,30 @@ class BinancePublic:
         )
         return calls
 
+    async def spot_tickers(self):
+        """সব Spot ticker (gainers/losers/new coin-এর জন্য)।"""
+        info, tickers = await asyncio.gather(
+            self.get_spot("/api/v3/exchangeInfo"),
+            self.get_spot("/api/v3/ticker/24hr"),
+        )
+        eligible = {
+            x["symbol"] for x in info["symbols"]
+            if x.get("status") == "TRADING" and x.get("quoteAsset") == "USDT"
+            and x.get("isSpotTradingAllowed", True)
+        }
+        self._set_mode("spot-mirror")
+        return [t for t in tickers if t.get("symbol") in eligible]
+
+    async def daily_age_days(self, symbol: str, cap: int = 31):
+        """দৈনিক candle সংখ্যা দিয়ে বয়স আন্দাজ (cap-এর বেশি হলে পুরোনো)।"""
+        try:
+            rows = await self.get_spot(
+                "/api/v3/klines", {"symbol": symbol, "interval": "1d", "limit": cap}
+            )
+            return len(rows)
+        except Exception:
+            return None
+
 
 def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
     """Return {name: (direction in {-1,0,1}, weight)} plus _diag."""
@@ -283,9 +307,10 @@ async def analyze_symbol(
             target = 1 if direction == "BUY" else -1
             aligned = sum(1 for d, _ in components.values() if d == target)
 
-            mtf_ok = (not CONFIG.require_mtf) or (
-                components["multi_timeframe"][0] == target
-            )
+            mtf_dir = components["multi_timeframe"][0]
+            # MTF একই দিকে হলে সবচেয়ে ভালো; বিপরীত দিকে হলে সিগন্যাল নয়।
+            # মাঝামাঝি (0) হলে score/aligned দিয়েই সিদ্ধান্ত।
+            mtf_ok = (not CONFIG.require_mtf) or mtf_dir != -target
             signal = (
                 direction
                 if score >= CONFIG.min_score
@@ -293,11 +318,25 @@ async def analyze_symbol(
                 and mtf_ok
                 else "WAIT"
             )
+            if signal != "WAIT" and score >= CONFIG.strong_score:
+                strength, strength_label = "STRONG", "শক্ত সিগন্যাল"
+            elif signal != "WAIT":
+                strength, strength_label = "NORMAL", "সাধারণ সিগন্যাল"
+            else:
+                strength, strength_label = "NONE", ""
             reason = (
-                "Confirmed multi-factor alignment"
+                f"{strength_label}: score {score}, aligned {aligned}/10"
                 if signal != "WAIT"
-                else "Confirmation threshold not met"
+                else f"শর্ত মেলেনি: score {score}/{CONFIG.min_score}, aligned {aligned}/{CONFIG.min_aligned}"
+                + (", MTF বিপরীতে" if not mtf_ok else "")
             )
+            price = primary["close"]
+            if direction == "BUY":
+                sl_price = price * (1 - CONFIG.paper_sl_pct / 100)
+                tp_price = price * (1 + CONFIG.paper_tp_pct / 100)
+            else:
+                sl_price = price * (1 + CONFIG.paper_sl_pct / 100)
+                tp_price = price * (1 - CONFIG.paper_tp_pct / 100)
 
             return {
                 "symbol": symbol,
@@ -322,6 +361,28 @@ async def analyze_symbol(
                     k: {"dir": d, "weight": w} for k, (d, w) in components.items()
                 },
                 "reason": reason,
+                "strength": strength,
+                "strength_label_bn": strength_label,
+                "volume_spike": bool(primary["volume_ratio"] >= 2.0),
+                "entry_price": price,
+                "sl_price": sl_price,
+                "tp_price": tp_price,
+                "closes": primary.get("closes_tail", []),
+                "ema9_dist_pct": round(primary.get("ema9_dist_pct", 0), 3),
+                "ema21_dist_pct": round(primary.get("ema21_dist_pct", 0), 3),
+                "ema50_dist_pct": round(primary.get("ema50_dist_pct", 0), 3),
+                "macd_hist_pct": round(primary.get("macd_hist_pct", 0), 4),
+                "return_1_pct": round(primary.get("return_1_pct", 0), 3),
+                "return_4_pct": round(primary.get("return_4_pct", 0), 3),
+                "return_12_pct": round(primary.get("return_12_pct", 0), 3),
+                "body_pct": round(primary.get("body_pct", 0), 3),
+                "upper_wick_ratio": round(primary.get("upper_wick_ratio", 0), 3),
+                "lower_wick_ratio": round(primary.get("lower_wick_ratio", 0), 3),
+                "range_pct": round(primary.get("range_pct", 0), 3),
+                "candle_dir": primary.get("candle_dir", 0),
+                "taker_buy_ratio": round(primary.get("taker_buy_ratio", 0.5), 3),
+                "breakout": primary.get("breakout", 0),
+                "ml_probability": None,
                 "data_status": "COMPLETE",
                 "data_source": api.data_source,
                 "candle_policy": "closed candles only",

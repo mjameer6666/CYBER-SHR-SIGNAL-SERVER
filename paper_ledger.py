@@ -354,3 +354,85 @@ def reset_account(balance: float | None = None, db_path: str | None = None) -> d
         return {"balance": bal, "equity": bal, "reset_at": now}
     finally:
         conn.close()
+
+
+# ---------- paper auto-trade ----------
+def _ensure_settings(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS paper_settings (key TEXT PRIMARY KEY, value TEXT)"
+    )
+
+
+def get_auto_enabled(db_path: str | None = None) -> bool:
+    conn = _conn(db_path)
+    try:
+        _ensure_settings(conn)
+        row = conn.execute(
+            "SELECT value FROM paper_settings WHERE key='auto_enabled'"
+        ).fetchone()
+        conn.commit()
+        # ডিফল্ট চালু: Jameer অটো paper চেয়েছেন, অ্যাপ থেকে বন্ধ করা যায়
+        return True if row is None else row[0] == "1"
+    finally:
+        conn.close()
+
+
+def set_auto_enabled(enabled: bool, db_path: str | None = None) -> bool:
+    conn = _conn(db_path)
+    try:
+        _ensure_settings(conn)
+        conn.execute(
+            "INSERT INTO paper_settings(key,value) VALUES('auto_enabled',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("1" if enabled else "0",),
+        )
+        conn.commit()
+        return enabled
+    finally:
+        conn.close()
+
+
+def paper_stats(db_path: str | None = None) -> dict[str, Any]:
+    conn = _conn(db_path)
+    try:
+        rows = conn.execute("SELECT pnl FROM paper_trades").fetchall()
+        pnls = [float(r[0] or 0) for r in rows]
+        wins = sum(1 for x in pnls if x > 0)
+        losses = sum(1 for x in pnls if x <= 0)
+        return {
+            "closed": len(pnls),
+            "wins": wins,
+            "losses": losses,
+            "win_rate": round(wins / len(pnls) * 100, 1) if pnls else 0.0,
+            "pnl": round(sum(pnls), 2),
+        }
+    finally:
+        conn.close()
+
+
+def auto_trade_from_scan(results: list[dict], max_new: int = 5) -> dict[str, Any]:
+    """scan ফলাফল থেকে paper অটো entry + SL/TP বন্ধ। আসল order কখনো নয়।"""
+    if not get_auto_enabled():
+        return {"enabled": False, "opened": [], "closed": []}
+    prices = {
+        r["symbol"]: float(r["price"])
+        for r in results
+        if r.get("symbol") and r.get("price")
+    }
+    closed = mark_to_market(prices) if prices else []
+    opened = []
+    for r in results:
+        if len(opened) >= max_new:
+            break
+        if r.get("signal") not in ("BUY", "SELL") or not r.get("price"):
+            continue
+        try:
+            pos = open_position(
+                r["symbol"], r["signal"], float(r["price"]),
+                meta={"score": r.get("score"), "strength": r.get("strength"),
+                      "from": "auto-scan"},
+            )
+            opened.append(pos)
+        except ValueError:
+            continue  # ওই কয়েনে আগেই position খোলা
+    return {"enabled": True, "opened": opened, "closed": closed}
