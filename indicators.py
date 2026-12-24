@@ -107,12 +107,13 @@ def adx(
 
 
 def macd_hist(closes: list[float]) -> float:
+    """MACD histogram. O(n) — আগের O(n²) সংস্করণের হুবহু একই মান।"""
     if len(closes) < 35:
         return 0.0
-    series = []
-    for i in range(26, len(closes) + 1):
-        seg = closes[:i]
-        series.append(ema(seg, 12) - ema(seg, 26))
+    ema12 = ema_series(closes, 12)  # ema12[k] = EMA of closes[:12+k]
+    ema26 = ema_series(closes, 26)  # ema26[k] = EMA of closes[:26+k]
+    # macd[j] = ema12 of closes[:26+j] - ema26 of closes[:26+j]
+    series = [ema12[j + 14] - ema26[j] for j in range(len(ema26))]
     if len(series) < 9:
         return series[-1] if series else 0.0
     signal = ema(series, 9)
@@ -149,7 +150,9 @@ def candle_features(rows: list[list[Any]], now_ms: int | None = None) -> dict[st
 
     ema9 = ema(closes, 9)
     ema21 = ema(closes, 21)
-    ema50 = ema(closes, 50)
+    # 40-49টা candle থাকলে ema(closes, 50) NaN দিত, trend নীরবে 0 হয়ে যেত।
+    # যতটা ডেটা আছে ততটা দিয়েই হিসাব (নতুন কয়েনে আন্দাজ, NaN নয়)।
+    ema50 = ema(closes, 50) if len(closes) >= 50 else ema(closes, len(closes))
     rsi_v = rsi(closes)
     hist = macd_hist(closes)
     atr = atr_pct(highs, lows, closes)

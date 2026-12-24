@@ -4,12 +4,26 @@ import os
 from dataclasses import dataclass
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass
 class EngineConfig:
     # Scoring thresholds
-    min_score: int = int(os.getenv("MIN_SCORE", "60"))
-    strong_score: int = int(os.getenv("STRONG_SCORE", "70"))
-    min_aligned: int = int(os.getenv("MIN_ALIGNED", "4"))
+    min_score: int = _env_int("MIN_SCORE", 60)
+    strong_score: int = _env_int("STRONG_SCORE", 70)
+    min_aligned: int = _env_int("MIN_ALIGNED", 4)
     require_mtf: bool = os.getenv("REQUIRE_MTF", "1") != "0"
 
     # Component weights
@@ -47,24 +61,32 @@ class EngineConfig:
 
     # Persistence
     db_path: str = os.getenv("SIGNAL_DB", "signals.db")
-    keep_history_days: int = int(os.getenv("HISTORY_DAYS", "14"))
+    keep_history_days: int = _env_int("HISTORY_DAYS", 14)
 
     # Backtest
     backtest_fee_bps: float = 4.0
 
     # Paper trading defaults
-    paper_sl_pct: float = float(os.getenv("PAPER_SL_PCT", "1.0"))
-    paper_tp_pct: float = float(os.getenv("PAPER_TP_PCT", "1.5"))
-    paper_risk_pct: float = float(os.getenv("PAPER_RISK_PCT", "1.0"))
-    paper_starting_balance: float = float(os.getenv("PAPER_BALANCE", "10000"))
+    paper_sl_pct: float = _env_float("PAPER_SL_PCT", 1.0)
+    paper_tp_pct: float = _env_float("PAPER_TP_PCT", 1.5)
+    paper_risk_pct: float = _env_float("PAPER_RISK_PCT", 1.0)
+    paper_starting_balance: float = _env_float("PAPER_BALANCE", 10000.0)
+    # Paper PnL থেকে প্রতি পাশে (entry+exit) কাটা ফি, bps-এ (4 bps = 0.04%)
+    paper_fee_bps: float = _env_float("PAPER_FEE_BPS", 4.0)
+    paper_max_open_positions: int = _env_int("PAPER_MAX_OPEN", 10)
 
     # WebSocket / stale data
-    stale_data_sec: int = int(os.getenv("STALE_DATA_SEC", "90"))
+    stale_data_sec: int = _env_int("STALE_DATA_SEC", 90)
     ws_reconnect_sec: float = 3.0
 
     # Notifications (webhook URL optional)
     notify_webhook: str = os.getenv("NOTIFY_WEBHOOK", "")
-    notify_min_score: int = int(os.getenv("NOTIFY_MIN_SCORE", "70"))
+    notify_min_score: int = _env_int("NOTIFY_MIN_SCORE", 70)
+
+    # ঐচ্ছিক: ADMIN_TOKEN সেট থাকলে সব POST (paper reset/open/close,
+    # ml/train, ws start/stop ইত্যাদি) X-Admin-Token হেডার ছাড়া চলবে না।
+    # সেট না থাকলে আগের মতোই খোলা (অ্যাপের সামঞ্জস্যের জন্য)।
+    admin_token: str = os.getenv("ADMIN_TOKEN", "")
 
     # ML
     model_dir: str = os.getenv("MODEL_DIR", "models")

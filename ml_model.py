@@ -31,10 +31,14 @@ except ImportError:
     classification_report = None  # type: ignore
 
 
+# শুধু যেগুলো ঐতিহাসিক ট্রেনিংয়ে আসল মান পাওয়া যায় সেগুলোই।
+# আগে order_book/OI/funding/long_short/taker_ratio ট্রেনিংয়ে সবসময় neutral
+# (ধ্রুবক) ছিল — মডেল সেগুলো শিখতই না, অথচ live-এ বদলানো মান যেত।
+# score/aligned-ও বাদ: live score দিকহীন (BUY 70 আর SELL 70 একই সংখ্যা),
+# ট্রেনিংয়ে ছিল কৃত্রিম signed মান — দুটো মিলত না, মডেল বিভ্রান্ত হতো।
 FEATURE_KEYS = [
-    "rsi", "atr_pct", "adx", "volume_ratio", "order_book_imbalance",
-    "open_interest_change_pct", "funding_rate", "long_short_ratio",
-    "taker_buy_sell_ratio", "price_vs_vwap_pct", "score", "aligned_factors",
+    "rsi", "atr_pct", "adx", "volume_ratio",
+    "price_vs_vwap_pct",
     "trend_1m", "trend_3m", "trend_5m", "trend_15m",
     "ema9_dist_pct", "ema21_dist_pct", "ema50_dist_pct", "macd_hist_pct",
     "return_1_pct", "return_4_pct", "return_12_pct", "body_pct",
@@ -73,41 +77,44 @@ def init_feature_store(path: str | None = None) -> None:
         conn.close()
 
 
+def _f(value, default: float) -> float:
+    """None/NaN/inf হলে default; আসল 0 মান 0-ই থাকে (আগে `or` দিয়ে বদলে যেত)।"""
+    import math
+
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
 def extract_feature_row(result: dict[str, Any]) -> dict[str, float]:
     tf = result.get("timeframe_trend") or {}
-    row = {
-        "rsi": float(result.get("rsi") or 50),
-        "atr_pct": float(result.get("atr_pct") or 0),
-        "adx": float(result.get("adx") or 0),
-        "volume_ratio": float(result.get("volume_ratio") or 1),
-        "order_book_imbalance": float(result.get("order_book_imbalance") or 0),
-        "open_interest_change_pct": float(result.get("open_interest_change_pct") or 0),
-        "funding_rate": float(result.get("funding_rate") or 0),
-        "long_short_ratio": float(result.get("long_short_ratio") or 1),
-        "taker_buy_sell_ratio": float(result.get("taker_buy_sell_ratio") or 1),
-        "price_vs_vwap_pct": float(result.get("price_vs_vwap_pct") or 0),
-        "score": float(result.get("score") or 0),
-        "aligned_factors": float(result.get("aligned_factors") or 0),
-        "trend_1m": float(tf.get("1m") or 0),
-        "trend_3m": float(tf.get("3m") or 0),
-        "trend_5m": float(tf.get("5m") or 0),
-        "trend_15m": float(tf.get("15m") or 0),
-        "ema9_dist_pct": float(result.get("ema9_dist_pct") or 0),
-        "ema21_dist_pct": float(result.get("ema21_dist_pct") or 0),
-        "ema50_dist_pct": float(result.get("ema50_dist_pct") or 0),
-        "macd_hist_pct": float(result.get("macd_hist_pct") or 0),
-        "return_1_pct": float(result.get("return_1_pct") or 0),
-        "return_4_pct": float(result.get("return_4_pct") or 0),
-        "return_12_pct": float(result.get("return_12_pct") or 0),
-        "body_pct": float(result.get("body_pct") or 0),
-        "upper_wick_ratio": float(result.get("upper_wick_ratio") or 0),
-        "lower_wick_ratio": float(result.get("lower_wick_ratio") or 0),
-        "range_pct": float(result.get("range_pct") or 0),
-        "candle_dir": float(result.get("candle_dir") or 0),
-        "taker_buy_ratio": float(result.get("taker_buy_ratio") or 0.5),
-        "breakout": float(result.get("breakout") or 0),
+    return {
+        "rsi": _f(result.get("rsi"), 50),
+        "atr_pct": _f(result.get("atr_pct"), 0),
+        "adx": _f(result.get("adx"), 0),
+        "volume_ratio": _f(result.get("volume_ratio"), 1),
+        "price_vs_vwap_pct": _f(result.get("price_vs_vwap_pct"), 0),
+        "trend_1m": _f(tf.get("1m"), 0),
+        "trend_3m": _f(tf.get("3m"), 0),
+        "trend_5m": _f(tf.get("5m"), 0),
+        "trend_15m": _f(tf.get("15m"), 0),
+        "ema9_dist_pct": _f(result.get("ema9_dist_pct"), 0),
+        "ema21_dist_pct": _f(result.get("ema21_dist_pct"), 0),
+        "ema50_dist_pct": _f(result.get("ema50_dist_pct"), 0),
+        "macd_hist_pct": _f(result.get("macd_hist_pct"), 0),
+        "return_1_pct": _f(result.get("return_1_pct"), 0),
+        "return_4_pct": _f(result.get("return_4_pct"), 0),
+        "return_12_pct": _f(result.get("return_12_pct"), 0),
+        "body_pct": _f(result.get("body_pct"), 0),
+        "upper_wick_ratio": _f(result.get("upper_wick_ratio"), 0),
+        "lower_wick_ratio": _f(result.get("lower_wick_ratio"), 0),
+        "range_pct": _f(result.get("range_pct"), 0),
+        "candle_dir": _f(result.get("candle_dir"), 0),
+        "taker_buy_ratio": _f(result.get("taker_buy_ratio"), 0.5),
+        "breakout": _f(result.get("breakout"), 0),
     }
-    return row
 
 
 def store_features(
@@ -124,9 +131,9 @@ def store_features(
             if r.get("data_status") != "COMPLETE":
                 continue
             feat = extract_feature_row(r)
-            # provisional label from directional bias for supervised bootstrap
-            bias = r.get("directional_bias") or r.get("signal")
-            label = 1 if bias == "BUY" else (0 if bias == "SELL" else None)
+            # label জানা নেই (ভবিষ্যৎ ফল) — আগে directional bias-কেই label
+            # বসানো হতো, ফলে "labeled_rows" আসল ফল না হয়েও পূর্ণ দেখাত।
+            label = None
             conn.execute(
                 "INSERT INTO features (ts, symbol, interval, label, payload) VALUES (?,?,?,?,?)",
                 (now, r.get("symbol"), interval, label, json.dumps(feat)),
@@ -258,8 +265,11 @@ def build_historical_samples(symbol: str, rows: list) -> list[tuple[int, dict, i
             for k in range(i - 13, i + 1)
         ]
         atr = (sum(trs) / len(trs)) / entry * 100
-        # ADX-এর বদলে trend শক্তির সহজ মাপ: EMA দূরত্ব থেকে আন্দাজ
-        adx_like = min(60.0, abs(ema9[i] - ema50[i]) / entry * 100 * 18)
+        # আসল ADX (live feature-এর সঙ্গে মিলিয়ে; আগে EMA-দূরত্বের আন্দাজ ছিল)
+        from indicators import adx as _adx
+
+        adx_like = _adx(highs[max(0, i - 99):i + 1], lows[max(0, i - 99):i + 1],
+                        closes[max(0, i - 99):i + 1])
         typical = [(highs[k] + lows[k] + closes[k]) / 3 for k in range(i - 29, i + 1)]
         qsum = sum(qvols[i - 29:i + 1])
         vwap = sum(t * q for t, q in zip(typical, qvols[i - 29:i + 1])) / qsum if qsum else entry
@@ -268,11 +278,8 @@ def build_historical_samples(symbol: str, rows: list) -> list[tuple[int, dict, i
         recent_low = min(lows[i - 20:i])
         feat = {
             "rsi": rsi_s[i], "atr_pct": atr, "adx": adx_like,
-            "volume_ratio": vol_ratio, "order_book_imbalance": 0.0,
-            "open_interest_change_pct": 0.0, "funding_rate": 0.0,
-            "long_short_ratio": 1.0, "taker_buy_sell_ratio": 1.0,
+            "volume_ratio": vol_ratio,
             "price_vs_vwap_pct": (entry - vwap) / vwap * 100 if vwap else 0.0,
-            "score": 0.0, "aligned_factors": 0.0,
             "trend_1m": trend_at(i, ema3, ema7, ema17),
             "trend_3m": trend_at(i, ema7, ema17, ema50),
             "trend_5m": trend_at(i, ema9, ema21, ema50),
@@ -292,12 +299,6 @@ def build_historical_samples(symbol: str, rows: list) -> list[tuple[int, dict, i
             "taker_buy_ratio": taker_buy[i] / qvols[i] if qvols[i] else 0.5,
             "breakout": 1.0 if entry > recent_high else (-1.0 if entry < recent_low else 0.0),
         }
-        # score/aligned ঐতিহাসিকভাবে নেই — trend/momentum থেকে আন্দাজ বসানো হয়
-        # যাতে live feature-এর সঙ্গে মাপ কাছাকাছি থাকে
-        votes = [feat["trend_1m"], feat["trend_3m"], feat["trend_5m"], feat["trend_15m"]]
-        maj = 1 if sum(votes) >= 0 else -1
-        feat["aligned_factors"] = float(sum(1 for v in votes if v == maj) + 2)
-        feat["score"] = 50.0 + 8.0 * sum(votes)
         samples.append((ts[i], feat, label))
     return samples
 
@@ -335,7 +336,10 @@ def train_from_samples(samples: list[tuple[int, dict, int]], symbols: list[str])
     if len(samples) < 300:
         return {"ok": False, "error": f"ঐতিহাসিক নমুনা কম: {len(samples)} (অন্তত 300 লাগবে)",
                 "samples": len(samples)}
-    X = np.array([[float(f.get(k, 0)) for k in FEATURE_KEYS] for _, f, _ in samples], dtype=float)
+    X = np.nan_to_num(
+        np.array([[float(f.get(k, 0)) for k in FEATURE_KEYS] for _, f, _ in samples], dtype=float),
+        nan=0.0, posinf=0.0, neginf=0.0,
+    )
     y = np.array([label for _, _, label in samples], dtype=int)
     if len(set(y.tolist())) < 2:
         return {"ok": False, "error": "একদিকেরই label এসেছে, ট্রেনিং সম্ভব নয়", "samples": len(samples)}
@@ -345,12 +349,19 @@ def train_from_samples(samples: list[tuple[int, dict, int]], symbols: list[str])
     n = len(samples)
     bounds = [(0, n // 2, 3 * n // 4), (0, 3 * n // 4, 7 * n // 8), (0, 7 * n // 8, n)]
     all_true, all_pred = [], []
+    horizon_ms = HORIZON * 5 * 60_000
+    ts_arr = [t for t, _, _ in samples]
     for tr_lo, tr_hi, te_hi in bounds:
-        if tr_hi - tr_lo < 200 or te_hi - tr_hi < 50:
+        # Purge: train নমুনার label পরের ৯০ মিনিট দেখে তৈরি; test শুরুর
+        # আগের ৯০ মিনিটের train নমুনা বাদ, নইলে label leakage হয়।
+        test_start_ts = ts_arr[tr_hi] if tr_hi < n else ts_arr[-1]
+        train_idx = [k for k in range(tr_lo, tr_hi)
+                     if ts_arr[k] + horizon_ms < test_start_ts]
+        if len(train_idx) < 200 or te_hi - tr_hi < 50:
             continue
-        if len(set(y[tr_lo:tr_hi].tolist())) < 2:
+        if len(set(y[train_idx].tolist())) < 2:
             continue
-        clf = _fit(X[tr_lo:tr_hi], y[tr_lo:tr_hi])
+        clf = _fit(X[train_idx], y[train_idx])
         pred = clf.predict(X[tr_hi:te_hi])
         m = _metrics(y[tr_hi:te_hi].tolist(), pred.tolist())
         folds.append(m)
@@ -386,8 +397,14 @@ def train_from_samples(samples: list[tuple[int, dict, int]], symbols: list[str])
     return meta
 
 
-async def train_historical(api, symbols: list[str] | None = None, limit: int = 1000) -> dict[str, Any]:
-    """বড় কয়েনগুলোর ঐতিহাসিক 5m klines এনে ট্রেনিং। Render free-তে হালকা রাখা।"""
+async def train_historical(api, symbols: list[str] | None = None, limit: int = 1000,
+                           batches: int = 3) -> dict[str, Any]:
+    """বড় কয়েনগুলোর ঐতিহাসিক 5m klines এনে ট্রেনিং।
+
+    Binance একবারে সর্বোচ্চ 1000 candle দেয় (~৩.৫ দিন); endTime দিয়ে
+    পেছনে গিয়ে batches×1000 (~১০ দিন) আনা হয়, নইলে মডেল মাত্র
+    সাড়ে তিন দিনের বাজার দেখে শিখত।
+    """
     import asyncio
 
     symbols = symbols or HIST_SYMBOLS
@@ -396,8 +413,24 @@ async def train_historical(api, symbols: list[str] | None = None, limit: int = 1
     async def fetch(sym):
         async with sem:
             try:
-                rows = await api.klines(sym, "5m", limit=limit)
-                return sym, build_historical_samples(sym, rows)
+                rows: list = []
+                end_time = None
+                for _ in range(max(1, batches)):
+                    batch = await api.klines(sym, "5m", limit=limit, end_time=end_time)
+                    if not batch:
+                        break
+                    rows = batch + rows
+                    end_time = int(batch[0][0]) - 1
+                    if len(batch) < limit:
+                        break
+                # duplicate open-time বাদ + ক্রম ঠিক
+                seen: dict[int, Any] = {}
+                for r in rows:
+                    seen[int(r[0])] = r
+                rows = [seen[k] for k in sorted(seen)]
+                # CPU-র কাজ event loop আটকাবে না
+                samples = await asyncio.to_thread(build_historical_samples, sym, rows)
+                return sym, samples
             except Exception:
                 return sym, []
 
@@ -414,7 +447,7 @@ async def train_historical(api, symbols: list[str] | None = None, limit: int = 1
     samples.sort(key=lambda x: x[0])
     if len(samples) > 8000:
         samples = samples[-8000:]
-    out = train_from_samples(samples, used)
+    out = await asyncio.to_thread(train_from_samples, samples, used)
     out["per_symbol"] = {sym: len(rows) for sym, rows in results}
     return out
 
@@ -447,7 +480,13 @@ def _load_model():
 
 
 def predict_proba(result: dict[str, Any]) -> dict[str, Any]:
-    """Scan result-এর জন্য P(BUY) — মডেল থাকলে।"""
+    """Scan result-এর জন্য P(BUY) — মডেল থাকলে।
+
+    অসম্পূর্ণ/ভুল ডেটায় (data_status != COMPLETE) অনুমান দেওয়া হয় না —
+    আগে ভুল symbol-এও default feature দিয়ে 0.644 probability আসত।
+    """
+    if result.get("data_status") not in (None, "COMPLETE"):
+        return {"ok": False, "error": "ডেটা অসম্পূর্ণ, ML অনুমান দেওয়া হয়নি"}
     try:
         clf, meta = _load_model()
     except Exception as exc:
@@ -456,16 +495,22 @@ def predict_proba(result: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "ML মডেল এখনো ট্রেন হয়নি — সার্ভার ট্যাবে ML Train চাপো"}
     feat = extract_feature_row(result)
     keys = (meta or {}).get("feature_keys") or FEATURE_KEYS
-    vec = [[float(feat.get(k, 0)) for k in keys]]
+    vec = [[_f(feat.get(k), 0) for k in keys]]
     try:
-        proba = float(clf.predict_proba(vec)[0][1])
+        classes = list(getattr(clf, "classes_", [0, 1]))
+        idx = classes.index(1) if 1 in classes else len(classes) - 1
+        proba = float(clf.predict_proba(vec)[0][idx])
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
     wf = (meta or {}).get("walk_forward") or {}
     return {
         "ok": True,
         "p_buy": round(proba, 4),
+        # p_sell আসলে "BUY জিতবে না"-র সম্ভাবনা; SELL-এর জয় আলাদা করে
+        # শেখানো হয়নি (label শুধু BUY দিকের triple-barrier)।
         "p_sell": round(1 - proba, 4),
+        "p_not_buy_win": round(1 - proba, 4),
+        "label_meaning": "পরের 90 মিনিটে +1.5% আগে ছুঁলে BUY জয়; p_sell = BUY না-জেতার সম্ভাবনা",
         "backend": (meta or {}).get("backend"),
         "model_samples": (meta or {}).get("samples"),
         "walk_forward_accuracy": wf.get("accuracy"),
@@ -474,6 +519,7 @@ def predict_proba(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def feature_stats(path: str | None = None) -> dict[str, Any]:
+    init_feature_store(path)
     conn = _fs_conn(path)
     try:
         total = conn.execute("SELECT COUNT(*) FROM features").fetchone()[0]

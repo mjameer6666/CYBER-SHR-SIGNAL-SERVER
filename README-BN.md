@@ -11,6 +11,17 @@ CYBER SHR 1K Signal Engine V4-এর backend সার্ভার। Binance Fu
 - Binance কোনো অঞ্চল থেকে 451 দিলে scan-এ error JSON আসবে, সার্ভার ভেঙে পড়বে না।
 - **Futures মোডের ডেটা Binance থেকে নয়:** Binance Futures (fapi) এই দেশ থেকে ও Render থেকে 451 আটকানো, তাই `market=futures` মোডে ডেটা আসে **Bitget USDT-Futures** থেকে (Bitget ব্যর্থ হলে **OKX USDT-SWAP** fallback)। দাম Binance-এর প্রায় একই, কিন্তু হুবহু এক নয় — ছোট পার্থক্য থাকতে পারে। funding rate, open interest, order book ও long/short ratio Bitget-এর আসল মান; taker ratio পাওয়া যায় না বলে neutral ধরা হয়। এটা শুধু ডেটা/সিগন্যাল — **আসল order নয়**, কোনো exchange-এই order পাঠানো হয় না।
 
+## v4.9.0 — অডিট ফিক্স (2026-12-24)
+
+- Score-এর risk_filter অংশ আগে শুধু BUY-কে +5 দিত (SELL পেত না); এখন দুই দিকেই সমান। Backtest-এও একই বাগ ছিল, ঠিক হয়েছে।
+- Stablecoin (USDC/U/USD1 ইত্যাদি) ও leveraged token universe থেকে বাদ — ওগুলোতে সিগন্যাল/paper ট্রেড হবে না।
+- ভুল symbol/অসম্পূর্ণ ডেটায় ML probability আর আসবে না (আগে default feature দিয়ে ভুয়া সংখ্যা আসত)।
+- Paper PnL থেকে এখন ফি কাটা হয় (প্রতি পাশে 4 bps, `PAPER_FEE_BPS`); gap-এ SL পেরিয়ে গেলে আসল দামে exit; খোলা position scan-এর বাইরে থাকলেও SL/TP যাচাই হয়; একসঙ্গে সর্বোচ্চ ১০টা খোলা position।
+- ML: ট্রেনিংয়ে ধ্রুবক/কৃত্রিম feature (order book/OI/funding/score ইত্যাদি) বাদ, আসল ADX, walk-forward-এ label leakage purge, ঐতিহাসিক ডেটা ~৩.৫ দিনের বদলে ~১০ দিন। **Deploy-এর পর একবার `/ml/train` চালাতে হবে** (নইলে পুরোনো মডেলই চলবে, feature তালিকা meta থেকে পড়া হয় বলে ভাঙবে না)।
+- Backtest: entry পরের candle-এর open-এ, compounded return, ফি-র লেবেল ঠিক; sweep অনেক দ্রুত (component cache)।
+- নিরাপত্তা: Render-এ `ADMIN_TOKEN` env বসালে সব POST-এ `X-Admin-Token` header লাগবে (না বসালে আগের মতো খোলা)। ভারী endpoint-এ rate limit আছে।
+- Upstream 429/5xx-এ সীমিত retry, ছোট cache; সাময়িক ভুলে সার্ভার স্থায়ী spot-mirror মোডে আটকাবে না।
+
 ## Render-এ বসানোর ধাপ
 
 1. GitHub-এ নতুন repo বানাও (প্রস্তাবিত নাম: `CYBER-SHR-SIGNAL-SERVER`) আর এই ফোল্ডারের সব ফাইল root-এ তোলো (`main.py`, বাকি `.py`, `requirements.txt`, `render.yaml`)।

@@ -23,7 +23,7 @@ SPOT_BASE = "https://data-api.binance.vision"
 BITGET_BASE = "https://api.bitget.com"
 OKX_BASE = "https://www.okx.com"
 
-ENGINE_VERSION = "4.5.0"
+ENGINE_VERSION = "4.9.0"
 
 FUTURES_SOURCE_LABELS = {
     "bitget": "futures-bitget (Binance Futures আটকানো, দাম প্রায় একই)",
@@ -77,6 +77,31 @@ def get_futures_status() -> dict[str, Any]:
 
 INTERVALS = ("1m", "3m", "5m", "15m")
 
+# Stablecoin/fiat base — এগুলোতে BUY/SELL সিগন্যাল ও paper ট্রেড অর্থহীন
+# (লাইভে UUSDT-তে SELL paper position খুলেছিল)। Universe থেকে বাদ।
+_STABLE_BASES = {
+    "USDC", "FDUSD", "TUSD", "DAI", "BUSD", "USDP", "USD1", "U", "USDE",
+    "PYUSD", "USDS", "GUSD", "FRAX", "LUSD", "SUSD", "USDX", "RLUSD",
+    "BFUSD", "EUR", "AEUR", "GBP", "XUSD", "USDG", "USDF", "USDY",
+}
+# Binance leveraged token (BTCUP ইত্যাদি) — সাধারণ কয়েনের সঙ্গে গুলাবেন না
+# বলে নির্দিষ্ট তালিকা (JUP-এর মতো নাম যাতে বাদ না পড়ে)।
+_LEVERAGED_SYMBOLS = {
+    f"{b}{suf}USDT"
+    for b in ("BTC", "ETH", "BNB", "XRP", "ADA", "LINK", "DOT", "LTC",
+              "EOS", "TRX", "XLM", "ATOM", "BCH", "FIL", "AAVE", "DOGE",
+              "SOL", "AVAX", "MATIC", "NEAR", "UNI", "SXP", "1INCH")
+    for suf in ("UP", "DOWN", "BULL", "BEAR")
+}
+
+
+def _is_excluded_symbol(symbol: str) -> bool:
+    symbol = str(symbol or "").upper()
+    if symbol in _LEVERAGED_SYMBOLS:
+        return True
+    base = symbol[:-4] if symbol.endswith("USDT") else symbol
+    return base in _STABLE_BASES
+
 _INTERVAL_MS = {
     "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000,
     "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000,
@@ -99,20 +124,31 @@ _futures_universe_cache: dict[str, Any] = {"ts": 0.0, "symbols": [], "source": N
 # যাতে বদলটা অর্থবহ হয় (প্রতি সেকেন্ডে বদলালে সবসময় প্রায় 0 আসত)।
 # সার্ভার restart হলে প্রথম দেখায় বদল 0 — সৎ হিসাব।
 _OI_SNAPSHOT_SEC = 300
-_oi_cache: dict[tuple[str, str], dict[str, float]] = {}
+# (source, symbol) -> [(ts, value), ...] শেষ ~১০ মিনিটের ইতিহাস
+_oi_cache: dict[tuple[str, str], list[tuple[float, float]]] = {}
 
 
 def _oi_baseline(source: str, symbol: str, current: float) -> float:
-    """আগের snapshot মান ফেরত দেয় (বদল মাপার ভিত্তি), দরকারে নবায়ন করে।"""
+    """~৫ মিনিট আগের OI মান ফেরত দেয় (rolling), যাতে % বদল অর্থবহ হয়।
+
+    আগের সংস্করণে snapshot নবায়নের পরের সব scan-এ বদল ~0 আসত, শুধু
+    ৫ মিনিটে একবার আসল বদল দেখা যেত। ইতিহাস না থাকলে (restart-এর পর
+    প্রথম দেখা) current-ই ফেরত — বদল 0, সৎ হিসাব।
+    """
     now = time.time()
-    entry = _oi_cache.get((source, symbol))
-    if entry is None:
-        _oi_cache[(source, symbol)] = {"value": current, "ts": now}
-        return current
-    baseline = entry["value"]
-    if now - entry["ts"] >= _OI_SNAPSHOT_SEC:
-        _oi_cache[(source, symbol)] = {"value": current, "ts": now}
-    return baseline
+    hist = _oi_cache.setdefault((source, symbol), [])
+    hist.append((now, current))
+    # ১০ মিনিটের পুরোনো ফেলে দাও, কিন্তু অন্তত একটা পুরোনো রাখো
+    while len(hist) > 2 and now - hist[0][0] > 600:
+        hist.pop(0)
+    target = now - _OI_SNAPSHOT_SEC
+    older = [v for ts, v in hist if ts <= target]
+    if older:
+        return older[-1]
+    # ৫ মিনিট আগের ডেটা নেই; সবচেয়ে পুরোনোটা অন্তত ৬০ সেকেন্ড আগের হলে সেটাই
+    if hist and now - hist[0][0] >= 60:
+        return hist[0][1]
+    return current
 
 
 def _futures_ok(source: str) -> None:
@@ -159,6 +195,33 @@ def _safe_num(value, default=0.0):
         return default
 
 
+# ছোট TTL cache: অ্যাপ + cron একই সময়ে scan করলে upstream-এ দ্বিগুণ
+# request যাবে না (rate limit বাঁচে)। দাম এমনিতেই শেষ closed candle-এর।
+_KLINE_CACHE_TTL = 15.0
+_DEEP_CACHE_TTL = 10.0
+_kline_cache: dict[tuple, tuple[float, Any]] = {}
+_deep_cache: dict[tuple, tuple[float, Any]] = {}
+
+
+def _cache_get(cache: dict, key: tuple, ttl: float):
+    hit = cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    return None
+
+
+def _cache_put(cache: dict, key: tuple, value: Any) -> None:
+    if len(cache) > 2000:
+        cache.clear()
+    cache[key] = (time.time(), value)
+
+
+def _is_geo_block(exc: Exception) -> bool:
+    """Binance Futures দেশ থেকে আটকানো (451/403) কিনা।"""
+    resp = getattr(exc, "response", None)
+    return getattr(resp, "status_code", None) in (451, 403)
+
+
 class BinancePublic:
     """market="spot" (ডিফল্ট): Binance Futures প্রথমে, 451 হলে Spot mirror।
     market="futures": Bitget USDT-Futures, ব্যর্থ হলে OKX USDT-SWAP fallback।"""
@@ -197,28 +260,47 @@ class BinancePublic:
         self.mode = mode
         _data_mode["mode"] = mode
 
+    async def _get_json(self, url: str, params: dict | None = None):
+        """GET + 429/5xx-এ সীমিত retry (Retry-After মান্য, সর্বোচ্চ ৫ সেকেন্ড)।"""
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = await self.client.get(url, params=params, timeout=15)
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                status = exc.response.status_code
+                if status != 429 and status < 500:
+                    raise
+                if attempt == 2:
+                    raise
+                try:
+                    wait = float(exc.response.headers.get("Retry-After") or 0)
+                except (TypeError, ValueError):
+                    wait = 0.0
+                await asyncio.sleep(min(max(wait, 0.5 * (attempt + 1)), 5.0))
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.5 * (attempt + 1))
+        raise last_exc  # pragma: no cover
+
     async def get(self, path: str, params: dict | None = None):
-        response = await self.client.get(BASE + path, params=params, timeout=15)
-        response.raise_for_status()
-        return response.json()
+        return await self._get_json(BASE + path, params=params)
 
     async def get_spot(self, path: str, params: dict | None = None):
-        response = await self.client.get(SPOT_BASE + path, params=params, timeout=15)
-        response.raise_for_status()
-        return response.json()
+        return await self._get_json(SPOT_BASE + path, params=params)
 
     async def _get_bitget(self, path: str, params: dict | None = None):
-        response = await self.client.get(BITGET_BASE + path, params=params, timeout=15)
-        response.raise_for_status()
-        payload = response.json()
+        payload = await self._get_json(BITGET_BASE + path, params=params)
         if str(payload.get("code")) != "00000":
             raise RuntimeError(f"Bitget error {payload.get('code')}: {payload.get('msg')}")
         return payload.get("data")
 
     async def _get_okx(self, path: str, params: dict | None = None):
-        response = await self.client.get(OKX_BASE + path, params=params, timeout=15)
-        response.raise_for_status()
-        payload = response.json()
+        payload = await self._get_json(OKX_BASE + path, params=params)
         if str(payload.get("code")) != "0":
             raise RuntimeError(f"OKX error {payload.get('code')}: {payload.get('msg')}")
         return payload.get("data")
@@ -276,23 +358,24 @@ class BinancePublic:
         try:
             rows = await self._futures_tickers_bitget()
             self._set_futures_source("bitget")
-            return rows
+            return [r for r in rows if not _is_excluded_symbol(r["symbol"])]
         except Exception as exc:
             _futures_err("bitget", exc)
             rows = await self._futures_tickers_okx()
             self._set_futures_source("okx")
-            return rows
+            return [r for r in rows if not _is_excluded_symbol(r["symbol"])]
 
-    async def _futures_klines_bitget(self, symbol: str, interval: str, limit: int):
-        rows = await self._get_bitget(
-            "/api/v2/mix/market/candles",
-            {
-                "symbol": symbol,
-                "productType": "USDT-FUTURES",
-                "granularity": _BITGET_GRANULARITY.get(interval, "5m"),
-                "limit": limit,
-            },
-        )
+    async def _futures_klines_bitget(self, symbol: str, interval: str, limit: int,
+                                     end_time: int | None = None):
+        params = {
+            "symbol": symbol,
+            "productType": "USDT-FUTURES",
+            "granularity": _BITGET_GRANULARITY.get(interval, "5m"),
+            "limit": limit,
+        }
+        if end_time:
+            params["endTime"] = end_time
+        rows = await self._get_bitget("/api/v2/mix/market/candles", params)
         if not rows:
             raise RuntimeError(f"Bitget candles empty for {symbol}")
         # Bitget পুরোনো → নতুন ক্রমে দেয়; [ts,o,h,l,c,baseVol,quoteVol]
@@ -301,16 +384,17 @@ class BinancePublic:
             for r in rows
         ]
 
-    async def _futures_klines_okx(self, symbol: str, interval: str, limit: int):
-        rows = await self._get_okx(
-            "/api/v5/market/candles",
-            {
-                "instId": _okx_inst_id(symbol),
-                "bar": _OKX_BAR.get(interval, "5m"),
-                # OKX একবারে সর্বোচ্চ 300টা দেয়
-                "limit": min(limit, 300),
-            },
-        )
+    async def _futures_klines_okx(self, symbol: str, interval: str, limit: int,
+                                  end_time: int | None = None):
+        params = {
+            "instId": _okx_inst_id(symbol),
+            "bar": _OKX_BAR.get(interval, "5m"),
+            # OKX একবারে সর্বোচ্চ 300টা দেয়
+            "limit": min(limit, 300),
+        }
+        if end_time:
+            params["after"] = end_time
+        rows = await self._get_okx("/api/v5/market/candles", params)
         if not rows:
             raise RuntimeError(f"OKX candles empty for {symbol}")
         # OKX নতুন → পুরোনো ক্রমে দেয়; [ts,o,h,l,c,vol,volCcy,volCcyQuote,confirm]
@@ -319,15 +403,16 @@ class BinancePublic:
             for r in reversed(rows)
         ]
 
-    async def _futures_klines(self, symbol: str, interval: str, limit: int):
+    async def _futures_klines(self, symbol: str, interval: str, limit: int,
+                              end_time: int | None = None):
         try:
-            rows = await self._futures_klines_bitget(symbol, interval, limit)
+            rows = await self._futures_klines_bitget(symbol, interval, limit, end_time)
             self._set_futures_source("bitget", symbol)
             return rows
         except Exception as exc:
             _futures_err("bitget", exc)
             try:
-                rows = await self._futures_klines_okx(symbol, interval, limit)
+                rows = await self._futures_klines_okx(symbol, interval, limit, end_time)
             except Exception as okx_exc:
                 _futures_err("okx", okx_exc)
                 raise
@@ -453,7 +538,11 @@ class BinancePublic:
                 and x.get("contractType") == "PERPETUAL"
             }
             self._set_mode("futures")
-        except Exception:
+        except Exception as exc:
+            # শুধু দেশ-ব্লক (451/403) হলেই স্থায়ীভাবে spot-mirror ধরা হয়।
+            # সাময়িক 429/নেটওয়ার্ক ভুলে পুরো সার্ভার spot মোডে আটকে যাবে না;
+            # এই call-এর জন্য spot fallback চলবে, পরের call আবার futures চেষ্টা করবে।
+            geo = _is_geo_block(exc) or str(exc) == "spot mode"
             info, tickers = await asyncio.gather(
                 self.get_spot("/api/v3/exchangeInfo"),
                 self.get_spot("/api/v3/ticker/24hr"),
@@ -465,8 +554,14 @@ class BinancePublic:
                 and x.get("quoteAsset") == "USDT"
                 and x.get("isSpotTradingAllowed", True)
             }
-            self._set_mode("spot-mirror")
-        liquid = [x for x in tickers if x.get("symbol") in eligible]
+            if geo:
+                self._set_mode("spot-mirror")
+            else:
+                self.mode = "spot-mirror"  # শুধু এই instance-এর জন্য
+        liquid = [
+            x for x in tickers
+            if x.get("symbol") in eligible and not _is_excluded_symbol(x.get("symbol", ""))
+        ]
         liquid.sort(key=lambda x: float(x.get("quoteVolume", 0)), reverse=True)
         symbols = [x["symbol"] for x in liquid]
         _universe_cache["ts"] = now
@@ -501,21 +596,51 @@ class BinancePublic:
             symbols = symbols[:limit]
         return symbols
 
-    async def klines(self, symbol: str, interval: str, limit: int | None = None):
+    async def klines(self, symbol: str, interval: str, limit: int | None = None,
+                     end_time: int | None = None):
         limit = limit or CONFIG.kline_limit
+        cache_key = (self.market, symbol, interval, limit, end_time)
+        cached = _cache_get(_kline_cache, cache_key, _KLINE_CACHE_TTL)
+        if cached is not None:
+            return cached
         if self.market == "futures":
-            return await self._futures_klines(symbol, interval, limit)
-        params = {"symbol": symbol, "interval": interval, "limit": limit}
+            rows = await self._futures_klines(symbol, interval, limit, end_time)
+            _cache_put(_kline_cache, cache_key, rows)
+            return rows
+        params: dict[str, Any] = {"symbol": symbol, "interval": interval, "limit": limit}
+        if end_time:
+            params["endTime"] = end_time
         if self.mode != "spot-mirror":
             try:
                 rows = await self.get("/fapi/v1/klines", params)
                 self._set_mode("futures")
+                _cache_put(_kline_cache, cache_key, rows)
                 return rows
-            except Exception:
-                self._set_mode("spot-mirror")
-        return await self.get_spot("/api/v3/klines", params)
+            except Exception as exc:
+                # ভুল symbol (400) বা 429-এ পুরো সার্ভার spot মোডে যাবে না;
+                # শুধু দেশ-ব্লকেই স্থায়ী spot-mirror।
+                if _is_geo_block(exc):
+                    self._set_mode("spot-mirror")
+                elif getattr(getattr(exc, "response", None), "status_code", None) == 400:
+                    raise
+                else:
+                    self.mode = "spot-mirror"
+        rows = await self.get_spot("/api/v3/klines", params)
+        _cache_put(_kline_cache, cache_key, rows)
+        return rows
 
     async def deep_data(self, symbol: str, interval: str):
+        cache_key = (self.market, self.mode, symbol, interval)
+        cached = _cache_get(_deep_cache, cache_key, _DEEP_CACHE_TTL)
+        if cached is not None:
+            return cached
+        result = await self._deep_data_uncached(symbol, interval)
+        # ব্যর্থ (Exception-ওয়ালা) ফল cache নয় — পরের call আবার চেষ্টা করবে
+        if not any(isinstance(v, Exception) for v in result):
+            _cache_put(_deep_cache, cache_key, result)
+        return result
+
+    async def _deep_data_uncached(self, symbol: str, interval: str):
         if self.market == "futures":
             return await self._futures_deep_data(symbol, interval)
         if self.mode == "spot-mirror":
@@ -558,8 +683,10 @@ class BinancePublic:
             if x.get("status") == "TRADING" and x.get("quoteAsset") == "USDT"
             and x.get("isSpotTradingAllowed", True)
         }
-        self._set_mode("spot-mirror")
-        return [t for t in tickers if t.get("symbol") in eligible]
+        return [
+            t for t in tickers
+            if t.get("symbol") in eligible and not _is_excluded_symbol(t.get("symbol", ""))
+        ]
 
     async def daily_age_days(self, symbol: str, cap: int = 31):
         """দৈনিক candle সংখ্যা দিয়ে বয়স আন্দাজ (cap-এর বেশি হলে পুরোনো)।"""
@@ -580,9 +707,10 @@ def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
     cfg = CONFIG
     depth, oi_hist, premium, ls_ratio, taker_ratio = deep_parts
 
-    bid_qty = sum(_safe_num(x[1]) for x in depth.get("bids", []))
-    ask_qty = sum(_safe_num(x[1]) for x in depth.get("asks", []))
-    book_imbalance = (bid_qty - ask_qty) / (bid_qty + ask_qty) if bid_qty + ask_qty else 0.0
+    # পরিমাণ (qty) নয়, USDT মূল্য (price×qty) দিয়ে imbalance
+    bid_val = sum(_safe_num(x[0]) * _safe_num(x[1]) for x in depth.get("bids", []))
+    ask_val = sum(_safe_num(x[0]) * _safe_num(x[1]) for x in depth.get("asks", []))
+    book_imbalance = (bid_val - ask_val) / (bid_val + ask_val) if bid_val + ask_val else 0.0
 
     oi_change = 0.0
     open_interest = 0.0
@@ -651,7 +779,9 @@ def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
         "multi_timeframe": (mtf_dir, cfg.weight_mtf),
         "breakout": (breakout_dir, cfg.weight_breakout),
         "adx": (adx_dir, cfg.weight_adx),
-        "risk_filter": (risk_ok, cfg.weight_risk),
+        # risk_filter দিকহীন: আগে dir=1 থাকায় BUY সবসময় +5 পেত, SELL পেত না।
+        # এখন analyze_symbol-এ দুই দিকেই সমানভাবে যোগ হয়।
+        "risk_filter": (0, cfg.weight_risk),
     }
     components["_diag"] = {
         "book_imbalance": book_imbalance,
@@ -661,6 +791,7 @@ def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
         "long_ratio": long_ratio,
         "taker_buy_sell": taker_buy_sell,
         "mtf_votes": mtf_votes,
+        "risk_ok": bool(risk_ok),
     }
     return components
 
@@ -696,6 +827,7 @@ async def analyze_symbol(
                     "signal": "WAIT",
                     "score": 0,
                     "reason": "Incomplete market data: " + ", ".join(missing),
+                    "aligned_factors": 0,
                     "data_status": "PARTIAL",
                     "market": api.market,
                     "open_interest": 0.0,
@@ -706,12 +838,16 @@ async def analyze_symbol(
             components = _score_components(primary, feats, tuple(deep))
             diag = components.pop("_diag")
 
-            long_points = sum(w for d, w in components.values() if d > 0)
-            short_points = sum(w for d, w in components.values() if d < 0)
+            directional = {k: v for k, v in components.items() if k != "risk_filter"}
+            long_points = sum(w for d, w in directional.values() if d > 0)
+            short_points = sum(w for d, w in directional.values() if d < 0)
             direction = "BUY" if long_points >= short_points else "SELL"
-            score = max(long_points, short_points)
+            risk_points = CONFIG.weight_risk if diag.get("risk_ok") else 0
+            score = max(long_points, short_points) + risk_points
             target = 1 if direction == "BUY" else -1
-            aligned = sum(1 for d, _ in components.values() if d == target)
+            aligned = sum(1 for d, _ in directional.values() if d == target)
+            if diag.get("risk_ok"):
+                aligned += 1
 
             mtf_dir = components["multi_timeframe"][0]
             # MTF একই দিকে হলে সবচেয়ে ভালো; বিপরীত দিকে হলে সিগন্যাল নয়।
@@ -792,16 +928,34 @@ async def analyze_symbol(
                 "breakout": primary.get("breakout", 0),
                 "ml_probability": None,
                 "data_status": "COMPLETE",
+                # কোন factor-এর ডেটা এই মোডে নেই (score-এর সর্বোচ্চ সীমা কমে)
+                "missing_factors": (
+                    ["open_interest", "funding"] if api.market == "spot" and api.mode == "spot-mirror"
+                    else ["volume_delta"] if api.market == "futures"
+                    else []
+                ),
+                "max_possible_score": (
+                    100 - CONFIG.weight_open_interest - CONFIG.weight_funding
+                    if api.market == "spot" and api.mode == "spot-mirror"
+                    else 100 - CONFIG.weight_volume if api.market == "futures"
+                    else 100
+                ),
                 "data_source": api.data_source_for(symbol),
                 "candle_policy": "closed candles only",
                 "engine_version": ENGINE_VERSION,
             }
         except Exception as exc:
+            # upstream URL/ভেতরের বিবরণ বাইরে নয়; শুধু ধরন + HTTP status
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            detail = f"HTTP {status}" if status else type(exc).__name__
+            if isinstance(exc, ValueError):
+                detail = str(exc)[:120]
             return {
                 "symbol": symbol,
                 "signal": "WAIT",
                 "score": 0,
-                "reason": f"Scan error: {type(exc).__name__}: {exc}",
+                "aligned_factors": 0,
+                "reason": f"Scan error: {detail}",
                 "data_status": "ERROR",
                 "market": api.market,
                 "open_interest": 0.0,

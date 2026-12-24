@@ -50,7 +50,7 @@ def start_worker() -> None:
     global _QUEUE, _WORKER_TASK
     if _WORKER_TASK and not _WORKER_TASK.done():
         return
-    _QUEUE = asyncio.Queue()
+    _QUEUE = asyncio.Queue(maxsize=500)
     _WORKER_TASK = asyncio.create_task(_worker())
 
 
@@ -87,19 +87,25 @@ async def enqueue_signal_alerts(results: list[dict[str, Any]], scan_meta: dict |
             "reason": r.get("reason"),
             "scan": scan_meta or {},
         }
-        await _QUEUE.put(payload)
-        count += 1
+        try:
+            _QUEUE.put_nowait(payload)
+            count += 1
+        except asyncio.QueueFull:
+            pass  # queue ভরা থাকলে alert ফেলে দাও, scan আটকাবে না
     return count
 
 
 async def enqueue_custom(message: str, data: dict | None = None) -> None:
     if _QUEUE is None:
         start_worker()
-    await _QUEUE.put(
-        {
-            "type": "custom",
-            "ts": int(time.time() * 1000),
-            "message": message,
-            "data": data or {},
-        }
-    )
+    try:
+        _QUEUE.put_nowait(
+            {
+                "type": "custom",
+                "ts": int(time.time() * 1000),
+                "message": str(message)[:500],
+                "data": data or {},
+            }
+        )
+    except asyncio.QueueFull:
+        pass

@@ -1,12 +1,46 @@
 """Paper-trading ledger with SL/TP simulation (research only)."""
 from __future__ import annotations
 import json
+import math
+import re
 import sqlite3
 import time
 import uuid
 from typing import Any
 
 from config import CONFIG
+
+_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,20}USDT$")
+# notional সর্বোচ্চ balance-এর এত গুণ (ছোট SL দিয়ে অসীম leverage ঠেকাতে)
+_MAX_NOTIONAL_MULT = 3.0
+
+
+def _finite_positive(value, name: str) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid {name}")
+    if not math.isfinite(v) or v <= 0:
+        raise ValueError(f"invalid {name}")
+    return v
+
+
+def _equity(conn: sqlite3.Connection, balance: float) -> float:
+    """balance + খোলা position-এর unrealized PnL (শেষ জানা দামে)।"""
+    equity = balance
+    try:
+        rows = conn.execute(
+            "SELECT side, entry_price, qty, last_price FROM paper_positions WHERE status='OPEN'"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return balance
+    for r in rows:
+        last = r["last_price"] or r["entry_price"]
+        if r["side"] == "BUY":
+            equity += (last - r["entry_price"]) * r["qty"]
+        else:
+            equity += (r["entry_price"] - last) * r["qty"]
+    return equity
 
 
 def _conn(db_path: str | None = None) -> sqlite3.Connection:
@@ -68,6 +102,17 @@ def init_paper_tables(db_path: str | None = None) -> None:
             )
             """
         )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_positions)")}
+        if "last_price" not in cols:
+            conn.execute("ALTER TABLE paper_positions ADD COLUMN last_price REAL")
+        try:
+            # এক symbol-এ একটাই OPEN position — race condition-এও
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_open_symbol "
+                "ON paper_positions(symbol) WHERE status='OPEN'"
+            )
+        except sqlite3.IntegrityError:
+            pass  # পুরোনো duplicate থাকলে index হবে না, কোডের check চলবে
         row = conn.execute("SELECT id FROM paper_account WHERE id = 1").fetchone()
         if not row:
             now = int(time.time() * 1000)
@@ -82,15 +127,19 @@ def init_paper_tables(db_path: str | None = None) -> None:
 
 
 def get_account(db_path: str | None = None) -> dict[str, Any]:
+    init_paper_tables(db_path)
     conn = _conn(db_path)
     try:
         row = conn.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
         open_pos = conn.execute(
             "SELECT COUNT(*) FROM paper_positions WHERE status = 'OPEN'"
         ).fetchone()[0]
+        balance = float(row["balance"])
         return {
-            "balance": row["balance"],
-            "equity": row["equity"],
+            "balance": balance,
+            # equity সবসময় balance + খোলা position-এর unrealized (শেষ জানা দামে);
+            # আগে close-এর পর equity=balance হয়ে unrealized হারিয়ে যেত।
+            "equity": _equity(conn, balance),
             "updated_at": row["updated_at"],
             "open_positions": open_pos,
         }
@@ -135,30 +184,42 @@ def open_position(
     side = side.upper()
     if side not in ("BUY", "SELL"):
         raise ValueError("side must be BUY or SELL")
-    if entry_price <= 0:
-        raise ValueError("invalid entry_price")
+    symbol = str(symbol or "").upper()
+    if not _SYMBOL_RE.match(symbol):
+        raise ValueError("invalid symbol (e.g. BTCUSDT)")
+    entry_price = _finite_positive(entry_price, "entry_price")
 
     sl_pct = sl_pct if sl_pct is not None else CONFIG.paper_sl_pct
     tp_pct = tp_pct if tp_pct is not None else CONFIG.paper_tp_pct
     risk_pct = risk_pct if risk_pct is not None else CONFIG.paper_risk_pct
+    # ঋণাত্মক/অসীম মান PnL-এর চিহ্ন উল্টে দিত (risk_pct<0 হলে qty<0)
+    sl_pct = _finite_positive(sl_pct, "sl_pct")
+    tp_pct = _finite_positive(tp_pct, "tp_pct")
+    risk_pct = _finite_positive(risk_pct, "risk_pct")
+    if sl_pct > 50 or tp_pct > 100 or risk_pct > 10:
+        raise ValueError("sl_pct/tp_pct/risk_pct out of range")
+    init_paper_tables(db_path)
 
     conn = _conn(db_path)
     try:
         # one position per symbol
         existing = conn.execute(
             "SELECT id FROM paper_positions WHERE symbol = ? AND status = 'OPEN'",
-            (symbol.upper(),),
+            (symbol,),
         ).fetchone()
         if existing:
             raise ValueError(f"Open position already exists for {symbol}")
 
         acct = conn.execute("SELECT balance FROM paper_account WHERE id = 1").fetchone()
         balance = float(acct["balance"])
+        if balance <= 0:
+            raise ValueError("paper balance exhausted")
         risk_amount = balance * (risk_pct / 100.0)
         stop_dist = entry_price * (sl_pct / 100.0)
-        if stop_dist <= 0:
-            raise ValueError("SL distance invalid")
         qty = risk_amount / stop_dist
+        # notional cap: খুব ছোট SL হলে qty অসীম বড় হয়ে যেত
+        max_qty = balance * _MAX_NOTIONAL_MULT / entry_price
+        qty = min(qty, max_qty)
 
         if side == "BUY":
             sl_price = entry_price * (1 - sl_pct / 100.0)
@@ -169,29 +230,32 @@ def open_position(
 
         pid = str(uuid.uuid4())
         now = int(time.time() * 1000)
-        conn.execute(
-            """
-            INSERT INTO paper_positions (
-                id, symbol, side, entry_price, qty, sl_price, tp_price,
-                opened_at, status, meta
-            ) VALUES (?,?,?,?,?,?,?,?, 'OPEN', ?)
-            """,
-            (
-                pid,
-                symbol.upper(),
-                side,
-                entry_price,
-                qty,
-                sl_price,
-                tp_price,
-                now,
-                json.dumps(meta or {}),
-            ),
-        )
+        try:
+            conn.execute(
+                """
+                INSERT INTO paper_positions (
+                    id, symbol, side, entry_price, qty, sl_price, tp_price,
+                    opened_at, status, meta
+                ) VALUES (?,?,?,?,?,?,?,?, 'OPEN', ?)
+                """,
+                (
+                    pid,
+                    symbol,
+                    side,
+                    entry_price,
+                    qty,
+                    sl_price,
+                    tp_price,
+                    now,
+                    json.dumps(meta or {}),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError(f"Open position already exists for {symbol}")
         conn.commit()
         return {
             "id": pid,
-            "symbol": symbol.upper(),
+            "symbol": symbol,
             "side": side,
             "entry_price": entry_price,
             "qty": qty,
@@ -208,22 +272,27 @@ def _close_position_row(conn: sqlite3.Connection, row: sqlite3.Row, exit_price: 
     side = row["side"]
     entry = row["entry_price"]
     qty = row["qty"]
+    exit_price = _finite_positive(exit_price, "exit_price")
     if side == "BUY":
-        pnl = (exit_price - entry) * qty
-        pnl_pct = (exit_price - entry) / entry * 100
+        gross_pnl = (exit_price - entry) * qty
     else:
-        pnl = (entry - exit_price) * qty
-        pnl_pct = (entry - exit_price) / entry * 100
+        gross_pnl = (entry - exit_price) * qty
+    # ফি: entry+exit দুই পাশে paper_fee_bps (আগে ফি ছিলই না, PnL বাড়িয়ে দেখাত)
+    fee = (entry + exit_price) * qty * CONFIG.paper_fee_bps / 10000.0
+    pnl = gross_pnl - fee
+    pnl_pct = pnl / (entry * qty) * 100 if entry and qty else 0.0
 
     now = int(time.time() * 1000)
-    conn.execute(
+    cur = conn.execute(
         """
         UPDATE paper_positions
         SET status='CLOSED', exit_price=?, closed_at=?, pnl=?, pnl_pct=?, exit_reason=?
-        WHERE id=?
+        WHERE id=? AND status='OPEN'
         """,
         (exit_price, now, pnl, pnl_pct, reason, row["id"]),
     )
+    if cur.rowcount == 0:
+        raise ValueError("Open position not found (already closed)")
     trade_id = str(uuid.uuid4())
     conn.execute(
         """
@@ -249,9 +318,10 @@ def _close_position_row(conn: sqlite3.Connection, row: sqlite3.Row, exit_price: 
     )
     acct = conn.execute("SELECT balance FROM paper_account WHERE id = 1").fetchone()
     new_bal = float(acct["balance"]) + pnl
+    equity = _equity(conn, new_bal)
     conn.execute(
         "UPDATE paper_account SET balance=?, equity=?, updated_at=? WHERE id=1",
-        (new_bal, new_bal, now),
+        (new_bal, equity, now),
     )
     return {
         "id": row["id"],
@@ -260,14 +330,19 @@ def _close_position_row(conn: sqlite3.Connection, row: sqlite3.Row, exit_price: 
         "entry_price": entry,
         "exit_price": exit_price,
         "pnl": round(pnl, 4),
+        "gross_pnl": round(gross_pnl, 4),
+        "fee": round(fee, 4),
         "pnl_pct": round(pnl_pct, 4),
         "exit_reason": reason,
         "closed_at": now,
         "balance": new_bal,
+        "equity": equity,
     }
 
 
 def close_position(position_id: str, exit_price: float, reason: str = "MANUAL", db_path: str | None = None) -> dict:
+    exit_price = _finite_positive(exit_price, "exit_price")
+    init_paper_tables(db_path)
     conn = _conn(db_path)
     try:
         row = conn.execute(
@@ -288,6 +363,12 @@ def mark_to_market(prices: dict[str, float], db_path: str | None = None) -> list
     Check open positions against latest prices.
     Close if SL or TP hit. prices = {symbol: last_price}
     """
+    prices = {
+        str(k).upper(): float(v)
+        for k, v in (prices or {}).items()
+        if isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+    }
+    init_paper_tables(db_path)
     closed = []
     conn = _conn(db_path)
     try:
@@ -298,36 +379,29 @@ def mark_to_market(prices: dict[str, float], db_path: str | None = None) -> list
             price = prices.get(row["symbol"])
             if price is None:
                 continue
+            conn.execute(
+                "UPDATE paper_positions SET last_price=? WHERE id=? AND status='OPEN'",
+                (price, row["id"]),
+            )
             side = row["side"]
             sl, tp = row["sl_price"], row["tp_price"]
             hit = None
             if side == "BUY":
                 if price <= sl:
-                    hit = ("SL", sl)
+                    # gap-এ দাম SL-এর অনেক নিচে গেলে আসল দামেই exit (আশাবাদী নয়)
+                    hit = ("SL", min(sl, price))
                 elif price >= tp:
                     hit = ("TP", tp)
             else:
                 if price >= sl:
-                    hit = ("SL", sl)
+                    hit = ("SL", max(sl, price))
                 elif price <= tp:
                     hit = ("TP", tp)
             if hit:
                 reason, exit_px = hit
                 closed.append(_close_position_row(conn, row, exit_px, reason))
-        # update equity mark
-        open_rows = conn.execute(
-            "SELECT * FROM paper_positions WHERE status = 'OPEN'"
-        ).fetchall()
         acct = conn.execute("SELECT balance FROM paper_account WHERE id = 1").fetchone()
-        equity = float(acct["balance"])
-        for row in open_rows:
-            p = prices.get(row["symbol"])
-            if p is None:
-                continue
-            if row["side"] == "BUY":
-                equity += (p - row["entry_price"]) * row["qty"]
-            else:
-                equity += (row["entry_price"] - p) * row["qty"]
+        equity = _equity(conn, float(acct["balance"]))
         now = int(time.time() * 1000)
         conn.execute(
             "UPDATE paper_account SET equity=?, updated_at=? WHERE id=1",
@@ -340,7 +414,12 @@ def mark_to_market(prices: dict[str, float], db_path: str | None = None) -> list
 
 
 def reset_account(balance: float | None = None, db_path: str | None = None) -> dict:
-    bal = balance if balance is not None else CONFIG.paper_starting_balance
+    bal = _finite_positive(
+        balance if balance is not None else CONFIG.paper_starting_balance, "balance"
+    )
+    if bal > 10_000_000:
+        raise ValueError("balance out of range")
+    init_paper_tables(db_path)
     conn = _conn(db_path)
     try:
         conn.execute("DELETE FROM paper_positions")
@@ -410,8 +489,16 @@ def paper_stats(db_path: str | None = None) -> dict[str, Any]:
         conn.close()
 
 
-def auto_trade_from_scan(results: list[dict], max_new: int = 5) -> dict[str, Any]:
-    """scan ফলাফল থেকে paper অটো entry + SL/TP বন্ধ। আসল order কখনো নয়।"""
+def auto_trade_from_scan(
+    results: list[dict],
+    max_new: int = 5,
+    mark_prices: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """scan ফলাফল থেকে paper অটো entry + SL/TP বন্ধ। আসল order কখনো নয়।
+
+    mark_prices: scan-এর বাইরের খোলা position-এর দাম (main.py এনে দেয়),
+    নইলে universe-এর বাইরের position-এর SL/TP কখনোই যাচাই হতো না।
+    """
     if not get_auto_enabled():
         return {"enabled": False, "opened": [], "closed": []}
     prices = {
@@ -419,10 +506,13 @@ def auto_trade_from_scan(results: list[dict], max_new: int = 5) -> dict[str, Any
         for r in results
         if r.get("symbol") and r.get("price")
     }
+    if mark_prices:
+        prices.update(mark_prices)
     closed = mark_to_market(prices) if prices else []
     opened = []
+    open_now = get_account()["open_positions"]
     for r in results:
-        if len(opened) >= max_new:
+        if len(opened) >= max_new or open_now + len(opened) >= CONFIG.paper_max_open_positions:
             break
         if r.get("signal") not in ("BUY", "SELL") or not r.get("price"):
             continue

@@ -63,6 +63,13 @@ class LiveKlineFeed:
     def subscribe(self, callback: Callable[[dict], Awaitable[None]]) -> None:
         self._subscribers.append(callback)
 
+    def unsubscribe(self, callback: Callable[[dict], Awaitable[None]]) -> None:
+        # না সরালে disconnect হওয়া client-এর queue চিরকাল বাড়ত (memory leak)
+        try:
+            self._subscribers.remove(callback)
+        except ValueError:
+            pass
+
     async def _emit(self, event: dict) -> None:
         for cb in list(self._subscribers):
             try:
@@ -73,7 +80,14 @@ class LiveKlineFeed:
     async def start(self, symbols: list[str], interval: str = "5m") -> None:
         if websockets is None:
             raise RuntimeError("websockets package not installed")
-        self._symbols = [s.upper() for s in symbols[:30]]  # hard cap streams
+        import re
+
+        self._symbols = [
+            s.upper() for s in symbols[:30]
+            if re.fullmatch(r"[A-Z0-9]{2,20}USDT", s.upper())
+        ]  # hard cap streams + যাচাই
+        if not self._symbols:
+            raise RuntimeError("No valid symbols")
         self._interval = interval
         if self._task and not self._task.done():
             await self.stop()

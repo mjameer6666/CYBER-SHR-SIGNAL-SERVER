@@ -1,11 +1,13 @@
 """CYBER SHR 1K Signal Engine V4 — FastAPI entrypoint."""
 from __future__ import annotations
 import asyncio
+import hmac
 import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 import httpx
 
@@ -75,6 +77,38 @@ app = FastAPI(
 )
 
 
+# ---------- নিরাপত্তা: ঐচ্ছিক admin token + rate limit ----------
+async def require_admin(x_admin_token: str | None = Header(default=None)):
+    """ADMIN_TOKEN env সেট থাকলে POST-এ X-Admin-Token লাগবে।
+
+    সেট না থাকলে আগের মতো খোলা (অ্যাপে token পাঠানোর ব্যবস্থা না থাকলে
+    ভাঙবে না)। Render-এ ADMIN_TOKEN বসিয়ে অ্যাপে header যোগ করলেই
+    paper reset / ml train-এর মতো কাজ বাইরের কেউ করতে পারবে না।
+    """
+    token = CONFIG.admin_token
+    if token and not hmac.compare_digest(x_admin_token or "", token):
+        raise HTTPException(status_code=401, detail="Admin token required")
+
+
+_rate_buckets: dict[str, deque] = defaultdict(deque)
+
+
+def rate_limit(request: Request, bucket: str, max_calls: int, window_sec: float):
+    """সাধারণ per-IP rate limit (ভারী endpoint-এর অপব্যবহার ঠেকাতে)।"""
+    fwd = request.headers.get("x-forwarded-for", "")
+    ip = fwd.split(",")[0].strip() or (request.client.host if request.client else "?")
+    key = f"{bucket}:{ip}"
+    now = time.time()
+    q = _rate_buckets[key]
+    while q and now - q[0] > window_sec:
+        q.popleft()
+    if len(q) >= max_calls:
+        raise HTTPException(status_code=429, detail="Too many requests, wait a bit")
+    q.append(now)
+    if len(_rate_buckets) > 5000:
+        _rate_buckets.clear()
+
+
 # ---------- core scan ----------
 @app.get("/health")
 async def health():
@@ -89,6 +123,7 @@ async def health():
         "paper": get_account(),
         "ml": feature_stats(),
         "ws": FEED.snapshot(),
+        "auth_enabled": bool(CONFIG.admin_token),
         "config": {
             "min_score": CONFIG.min_score,
             "strong_score": CONFIG.strong_score,
@@ -101,8 +136,9 @@ async def health():
 
 @app.get("/scan")
 async def scan(
+    request: Request,
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
-    universe_limit: int = Query(100, ge=0, le=500),
+    universe_limit: int = Query(100, ge=0, le=200),
     concurrency: int = Query(5, ge=1, le=8),
     min_score: int = Query(0, ge=0, le=100),
     signal_filter: str = Query("ALL", pattern="^(ALL|BUY|SELL|WAIT)$"),
@@ -111,6 +147,7 @@ async def scan(
     notify: int = Query(1, ge=0, le=1),
     market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
+    rate_limit(request, "scan", 20, 60)
     api = BinancePublic(app.state.http, market=market)
     started = time.time()
     try:
@@ -119,9 +156,10 @@ async def scan(
         raise HTTPException(status_code=502, detail=f"Universe failed ({market}): {type(exc).__name__}")
 
     sem = asyncio.Semaphore(concurrency)
-    results = await asyncio.gather(
+    all_results = await asyncio.gather(
         *[analyze_symbol(api, s, interval, sem) for s in symbols]
     )
+    results = list(all_results)
 
     if signal_filter != "ALL":
         results = [r for r in results if r.get("signal") == signal_filter]
@@ -154,10 +192,38 @@ async def scan(
             ml = predict_proba(r)
             r["ml_probability"] = ml.get("p_buy") if ml.get("ok") else None
 
-    # Paper অটো-ট্রেড: BUY/SELL এলে নিজে paper entry, SL/TP-তে বন্ধ
+    # Paper অটো-ট্রেড: BUY/SELL এলে নিজে paper entry, SL/TP-তে বন্ধ।
+    # খোলা position universe/filter-এর বাইরে থাকলেও তার দাম এনে mark করা হয়,
+    # নইলে ওই position-এর SL/TP কখনোই যাচাই হতো না।
     paper_auto = {"enabled": get_auto_enabled(), "opened": [], "closed": []}
     try:
-        paper_auto = auto_trade_from_scan(results)
+        mark_prices = {
+            r["symbol"]: float(r["price"])
+            for r in all_results
+            if r.get("symbol") and r.get("price")
+        }
+        try:
+            open_syms = [pos["symbol"] for pos in list_positions(status="OPEN")]
+        except Exception:
+            open_syms = []
+        missing = [sym for sym in open_syms if sym not in mark_prices][:20]
+        if missing:
+            async def _last_price(sym: str):
+                for mkt in (market, "futures" if market == "spot" else "spot"):
+                    try:
+                        rows = await BinancePublic(app.state.http, market=mkt).klines(
+                            sym, "1m", limit=2
+                        )
+                        if rows:
+                            return sym, float(rows[-1][4])
+                    except Exception:
+                        continue
+                return sym, None
+
+            for sym, px in await asyncio.gather(*[_last_price(x) for x in missing]):
+                if px:
+                    mark_prices[sym] = px
+        paper_auto = auto_trade_from_scan(results, mark_prices=mark_prices)
     except Exception:
         pass
 
@@ -263,15 +329,19 @@ async def get_config():
 # ---------- backtest ----------
 @app.get("/backtest/multi")
 async def backtest_multi(
+    request: Request,
     symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT", description="Comma-separated"),
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
     hold_bars: int = Query(6, ge=1, le=48),
     limit: int = Query(400, ge=100, le=800),
     market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
+    rate_limit(request, "backtest", 10, 60)
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
-    if not syms or len(syms) > 15:
-        raise HTTPException(status_code=400, detail="Provide 1-15 symbols")
+    if not syms or len(syms) > 15 or any(
+        not x.endswith("USDT") or not x.isalnum() for x in syms
+    ):
+        raise HTTPException(status_code=400, detail="Provide 1-15 symbols like BTCUSDT")
     api = BinancePublic(app.state.http, market=market)
     now_ms = int(time.time() * 1000)
     symbol_klines: dict[str, list] = {}
@@ -283,7 +353,9 @@ async def backtest_multi(
             continue
     if not symbol_klines:
         raise HTTPException(status_code=502, detail="No klines fetched")
-    result = run_multi_symbol_backtest(symbol_klines, hold_bars=hold_bars)
+    result = await asyncio.to_thread(
+        run_multi_symbol_backtest, symbol_klines, hold_bars=hold_bars
+    )
     result["market"] = market
     result["data_source"] = api.data_source
     return result
@@ -292,6 +364,7 @@ async def backtest_multi(
 
 @app.get("/backtest/{symbol}")
 async def backtest_symbol(
+    request: Request,
     symbol: str,
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
     hold_bars: int = Query(6, ge=1, le=48),
@@ -299,6 +372,7 @@ async def backtest_symbol(
     min_score: int = Query(65, ge=40, le=95),
     market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
+    rate_limit(request, "backtest", 10, 60)
     symbol = symbol.upper()
     if not symbol.endswith("USDT") or not symbol.isalnum():
         raise HTTPException(status_code=400, detail="Invalid symbol")
@@ -309,7 +383,9 @@ async def backtest_symbol(
         raise HTTPException(status_code=502, detail=f"Klines failed: {type(exc).__name__}")
     now_ms = int(time.time() * 1000)
     closed = [r for r in klines if int(r[6]) < now_ms]
-    summary = run_backtest(closed, hold_bars=hold_bars, min_score=min_score)
+    summary = await asyncio.to_thread(
+        run_backtest, closed, hold_bars=hold_bars, min_score=min_score
+    )
     summary["symbol"] = symbol
     summary["interval"] = interval
     summary["market"] = market
@@ -320,13 +396,17 @@ async def backtest_symbol(
 
 @app.get("/backtest/sweep/{symbol}")
 async def backtest_sweep(
+    request: Request,
     symbol: str,
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
     limit: int = Query(500, ge=150, le=1000),
     top_n: int = Query(10, ge=1, le=30),
     market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
+    rate_limit(request, "sweep", 3, 60)
     symbol = symbol.upper()
+    if not symbol.endswith("USDT") or not symbol.isalnum():
+        raise HTTPException(status_code=400, detail="Invalid symbol")
     api = BinancePublic(app.state.http, market=market)
     try:
         klines = await api.klines(symbol, interval, limit=limit)
@@ -334,7 +414,7 @@ async def backtest_sweep(
         raise HTTPException(status_code=502, detail=str(type(exc).__name__))
     now_ms = int(time.time() * 1000)
     closed = [r for r in klines if int(r[6]) < now_ms]
-    result = parameter_sweep(closed, top_n=top_n)
+    result = await asyncio.to_thread(parameter_sweep, closed, top_n=top_n)
     result["symbol"] = symbol
     result["interval"] = interval
     result["market"] = market
@@ -345,17 +425,17 @@ async def backtest_sweep(
 
 # ---------- paper trading ----------
 class PaperOpenBody(BaseModel):
-    symbol: str
+    symbol: str = Field(pattern="^[A-Za-z0-9]{2,20}USDT$")
     side: str = Field(pattern="^(BUY|SELL|buy|sell)$")
-    entry_price: float
-    sl_pct: float | None = None
-    tp_pct: float | None = None
-    risk_pct: float | None = None
+    entry_price: float = Field(gt=0)
+    sl_pct: float | None = Field(default=None, gt=0, le=50)
+    tp_pct: float | None = Field(default=None, gt=0, le=100)
+    risk_pct: float | None = Field(default=None, gt=0, le=10)
 
 
 class PaperCloseBody(BaseModel):
-    exit_price: float
-    reason: str = "MANUAL"
+    exit_price: float = Field(gt=0)
+    reason: str = Field(default="MANUAL", max_length=50)
 
 
 class PaperMarkBody(BaseModel):
@@ -377,7 +457,7 @@ async def paper_trades(limit: int = Query(50, ge=1, le=200)):
     return {"items": list_trades(limit=limit)}
 
 
-@app.post("/paper/open")
+@app.post("/paper/open", dependencies=[Depends(require_admin)])
 async def paper_open(body: PaperOpenBody):
     try:
         return open_position(
@@ -392,7 +472,7 @@ async def paper_open(body: PaperOpenBody):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/paper/close/{position_id}")
+@app.post("/paper/close/{position_id}", dependencies=[Depends(require_admin)])
 async def paper_close(position_id: str, body: PaperCloseBody):
     try:
         return close_position(position_id, body.exit_price, body.reason)
@@ -400,18 +480,21 @@ async def paper_close(position_id: str, body: PaperCloseBody):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/paper/mark")
+@app.post("/paper/mark", dependencies=[Depends(require_admin)])
 async def paper_mark(body: PaperMarkBody):
     closed = mark_to_market(body.prices)
     return {"closed": closed, "account": get_account()}
 
 
-@app.post("/paper/reset")
-async def paper_reset(balance: float | None = None):
-    return reset_account(balance=balance)
+@app.post("/paper/reset", dependencies=[Depends(require_admin)])
+async def paper_reset(balance: float | None = Query(default=None, gt=0, le=10_000_000)):
+    try:
+        return reset_account(balance=balance)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/paper/open-from-signal/{symbol}")
+@app.post("/paper/open-from-signal/{symbol}", dependencies=[Depends(require_admin)])
 async def paper_open_from_signal(
     symbol: str,
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
@@ -441,14 +524,14 @@ async def notifications(limit: int = Query(50, ge=1, le=200)):
     return {"items": notify_history(limit)}
 
 
-@app.post("/notifications/test")
-async def notifications_test(message: str = "test alert from CYBER SHR"):
+@app.post("/notifications/test", dependencies=[Depends(require_admin)])
+async def notifications_test(message: str = Query("test alert from CYBER SHR", max_length=500)):
     await enqueue_custom(message)
     return {"queued": True}
 
 
 # ---------- WebSocket live feed ----------
-@app.post("/ws/start")
+@app.post("/ws/start", dependencies=[Depends(require_admin)])
 async def ws_start(
     symbols: str = Query("BTCUSDT,ETHUSDT", description="Comma-separated, max 30"),
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
@@ -463,7 +546,7 @@ async def ws_start(
     return {"started": True, "snapshot": FEED.snapshot()}
 
 
-@app.post("/ws/stop")
+@app.post("/ws/stop", dependencies=[Depends(require_admin)])
 async def ws_stop():
     await FEED.stop()
     return {"stopped": True}
@@ -478,10 +561,13 @@ async def ws_status():
 async def ws_live(websocket: WebSocket):
     """Client WebSocket: receives live kline events from the Binance feed."""
     await websocket.accept()
-    queue: asyncio.Queue = asyncio.Queue()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=100)
 
     async def on_event(event: dict):
-        await queue.put(event)
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
 
     FEED.subscribe(on_event)
     try:
@@ -502,6 +588,8 @@ async def ws_live(websocket: WebSocket):
             await websocket.close()
         except Exception:
             pass
+    finally:
+        FEED.unsubscribe(on_event)
 
 
 # ---------- ML ----------
@@ -510,11 +598,21 @@ async def ml_stats():
     return feature_stats()
 
 
-@app.post("/ml/train")
-async def ml_train():
+_train_lock = asyncio.Lock()
+_train_last_at = 0.0
+
+
+@app.post("/ml/train", dependencies=[Depends(require_admin)])
+async def ml_train(request: Request):
     """ঐতিহাসিক klines থেকে হাজার হাজার নমুনা বানিয়ে walk-forward ট্রেনিং।"""
-    api = BinancePublic(app.state.http)
-    return await train_historical(api)
+    global _train_last_at
+    rate_limit(request, "ml_train", 3, 300)
+    if _train_lock.locked():
+        raise HTTPException(status_code=409, detail="ML training already running")
+    async with _train_lock:
+        _train_last_at = time.time()
+        api = BinancePublic(app.state.http)
+        return await train_historical(api)
 
 
 @app.get("/ml/predict/{symbol}")
@@ -541,18 +639,28 @@ _market_cache: dict[str, dict[str, Any]] = {
     "spot": {"ts": 0.0, "data": None},
     "futures": {"ts": 0.0, "data": None},
 }
+_market_locks = {"spot": asyncio.Lock(), "futures": asyncio.Lock()}
 
 
 @app.get("/market/overview")
 async def market_overview(market: str = Query("spot", pattern="^(spot|futures)$")):
+    cache = _market_cache[market]
+    if cache["data"] and time.time() - cache["ts"] < 600:
+        return cache["data"]
+    # একই সময়ে অনেক request এলে একটাই upstream fetch (stampede ঠেকানো)
+    async with _market_locks[market]:
+        if cache["data"] and time.time() - cache["ts"] < 600:
+            return cache["data"]
+        return await _market_overview_uncached(market)
+
+
+async def _market_overview_uncached(market: str):
     """Top Gainers/Losers (২৪ঘণ্টা) + নতুন কয়েন (দৈনিক candle বয়স দিয়ে)।
 
     market=futures হলে Bitget USDT-Futures (ব্যর্থ হলে OKX) তালিকা থেকে।
     """
     now = time.time()
     cache = _market_cache[market]
-    if cache["data"] and now - cache["ts"] < 600:
-        return cache["data"]
     api = BinancePublic(app.state.http, market=market)
     try:
         tickers = (
@@ -643,7 +751,7 @@ async def paper_auto_status():
     }
 
 
-@app.post("/paper/auto")
+@app.post("/paper/auto", dependencies=[Depends(require_admin)])
 async def paper_auto_set(enabled: int = Query(..., ge=0, le=1)):
     set_auto_enabled(bool(enabled))
     return await paper_auto_status()

@@ -160,6 +160,7 @@ def query_history(
     since_ms: int | None = None,
     db_path: str | None = None,
 ) -> list[dict[str, Any]]:
+    init_db(db_path)
     conn = _connect(db_path)
     try:
         clauses = ["1=1"]
@@ -173,7 +174,7 @@ def query_history(
         if since_ms:
             clauses.append("generated_at >= ?")
             params.append(since_ms)
-        params.append(min(max(limit, 1), 1000))
+        params.append(min(max(limit, 1), 5000))
         sql = f"""
             SELECT id, run_id, generated_at, symbol, interval, signal, directional_bias,
                    score, aligned_factors, price, rsi, atr_pct, volume_ratio,
@@ -207,6 +208,7 @@ def export_csv(
 
 
 def stats_summary(db_path: str | None = None) -> dict[str, Any]:
+    init_db(db_path)
     conn = _connect(db_path)
     try:
         total = conn.execute("SELECT COUNT(*) FROM signals").fetchone()[0]
@@ -234,6 +236,7 @@ def daily_report(db_path: str | None = None) -> dict[str, Any]:
     """আজকের (Asia/Dhaka) সিগন্যাল ও paper ফলাফল।"""
     from datetime import datetime, timedelta, timezone
 
+    init_db(db_path)
     dhaka = timezone(timedelta(hours=6))
     now = datetime.now(dhaka)
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -246,8 +249,8 @@ def daily_report(db_path: str | None = None) -> dict[str, Any]:
         ).fetchall()
         by = {r["signal"]: r["c"] for r in rows}
         strong = conn.execute(
-            "SELECT COUNT(*) FROM signals WHERE generated_at>=? AND signal IN ('BUY','SELL') AND score>=70",
-            (start_ms,),
+            "SELECT COUNT(*) FROM signals WHERE generated_at>=? AND signal IN ('BUY','SELL') AND score>=?",
+            (start_ms, CONFIG.strong_score),
         ).fetchone()[0]
         trades = []
         try:
@@ -270,7 +273,8 @@ def daily_report(db_path: str | None = None) -> dict[str, Any]:
             "paper_today": {
                 "closed_today": len(pnls),
                 "wins": sum(1 for x in pnls if x > 0),
-                "losses": sum(1 for x in pnls if x <= 0),
+                "losses": sum(1 for x in pnls if x < 0),
+                "breakeven": sum(1 for x in pnls if x == 0),
                 "pnl_today": round(sum(pnls), 2),
             },
             "note": "সার্ভার restart হলে হিসাব মুছে যেতে পারে (ফ্রি ডিস্ক নেই)। Paper ফল লাভের নিশ্চয়তা নয়।",
