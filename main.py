@@ -19,6 +19,7 @@ from engine import (
     get_data_source,
     get_futures_status,
     ENGINE_VERSION,
+    pump_sell_analysis,
 )
 from storage import init_db, save_scan, query_history, export_csv, purge_old, stats_summary, daily_report
 from backtest import run_backtest, run_multi_symbol_backtest, parameter_sweep
@@ -705,7 +706,46 @@ async def _market_overview_uncached(market: str):
                 r = row(t)
                 r["age_days"] = age
                 new_coins.append(r)
-    new_coins.sort(key=lambda x: x["age_days"])
+    # সবচেয়ে বেশি উঠেছে আগে (পাম্প SELL-এর জন্য), বয়স পাশে থাকে
+    new_coins.sort(key=lambda x: x["change_pct"], reverse=True)
+
+
+    # ---- পাম্প SELL: নতুন কয়েনের মধ্যে সবচেয়ে বেশি হাই হওয়াগুলোর
+    # পাম্প-শেষ SELL হিসাব (RSI/volume/funding/হাই থেকে নামা + SL/TP) ----
+    ticker_by_symbol = {t.get("symbol"): t for t in tickers}
+    pump_candidates = [c for c in new_coins if c["change_pct"] > 0][:10]
+    pump_sem = asyncio.Semaphore(4)
+
+    async def pump_of(c):
+        async with pump_sem:
+            try:
+                rows15, rows1d = await asyncio.gather(
+                    api.klines(c["symbol"], "15m", limit=100),
+                    api.klines(c["symbol"], "1d", limit=31),
+                )
+                funding = ticker_by_symbol.get(c["symbol"], {}).get("funding_rate")
+                out = dict(c)
+                out.update(pump_sell_analysis(
+                    rows15, rows1d, c["change_pct"],
+                    float(funding) if funding is not None else None))
+                return out
+            except Exception:
+                out = dict(c)
+                out.update({"sell_score": 0, "label_bn": "ডেটা আসেনি — SELL হিসাব হয়নি",
+                            "signs_bn": [], "data_ok": False})
+                return out
+
+    pump_sell = await asyncio.gather(*[pump_of(c) for c in pump_candidates])
+    pump_sell.sort(key=lambda x: (x.get("sell_score", 0), x["change_pct"]), reverse=True)
+    pump_hot = [c for c in pump_sell if c["change_pct"] >= 20]
+    if pump_hot:
+        names = ", ".join(f"{c['symbol']} +{c['change_pct']:.0f}%" for c in pump_hot[:5])
+        pump_alert = (f"🔻 এই কয়েনগুলোর দাম প্রচুর হাই হয়েছে ({names}) — "
+                      "সেলিং-এর সম্ভাবনা প্রচুর বেশি। তবে পাম্প আরও বাড়তে পারে, "
+                      "স্টপ লস ছাড়া SELL নয়, লাভের গ্যারান্টি নেই।")
+    else:
+        pump_alert = ("এখন নতুন কয়েনের মধ্যে প্রচুর হাই হওয়া কয়েন নেই — "
+                      "তালিকায় SELL score দেখে নজর রাখো। স্টপ লস ছাড়া SELL নয়।")
 
     if market == "futures":
         note = (
@@ -731,6 +771,8 @@ async def _market_overview_uncached(market: str):
         "gainers": gainers,
         "losers": losers,
         "new_coins": new_coins[:20],
+        "pump_sell": pump_sell,
+        "pump_alert_bn": pump_alert,
         "data_source": data_source,
         "note": note,
         "generated_at": int(now * 1000),

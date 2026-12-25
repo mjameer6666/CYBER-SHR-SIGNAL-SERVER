@@ -214,6 +214,21 @@ def open_position(
         balance = float(acct["balance"])
         if balance <= 0:
             raise ValueError("paper balance exhausted")
+        # v4.11.0 ঝুঁকি সীমা: সর্বোচ্চ position ও দৈনিক loss limit
+        open_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM paper_positions WHERE status = 'OPEN'"
+        ).fetchone()["n"]
+        if open_count >= CONFIG.paper_max_open_positions:
+            raise ValueError("max open paper positions reached")
+        import datetime as _dt
+        day_start = int(_dt.datetime.combine(
+            _dt.date.today(), _dt.time.min).timestamp() * 1000)
+        daily = conn.execute(
+            "SELECT COALESCE(SUM(pnl),0) AS s FROM paper_trades WHERE closed_at >= ?",
+            (day_start,),
+        ).fetchone()["s"]
+        if daily <= -max(50.0, balance * CONFIG.paper_daily_loss_pct / 100.0):
+            raise ValueError("daily paper loss limit reached")
         risk_amount = balance * (risk_pct / 100.0)
         stop_dist = entry_price * (sl_pct / 100.0)
         qty = risk_amount / stop_dist
@@ -517,8 +532,11 @@ def auto_trade_from_scan(
         if r.get("signal") not in ("BUY", "SELL") or not r.get("price"):
             continue
         try:
+            _atr = float(r.get("atr_pct") or 0)
+            _sl = min(3.0, max(0.5, 1.2 * _atr)) if _atr > 0 else None
             pos = open_position(
                 r["symbol"], r["signal"], float(r["price"]),
+                sl_pct=_sl, tp_pct=(_sl * 1.5 if _sl else None),
                 meta={"score": r.get("score"), "strength": r.get("strength"),
                       "from": "auto-scan"},
             )

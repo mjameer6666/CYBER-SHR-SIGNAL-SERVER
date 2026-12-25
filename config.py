@@ -73,7 +73,8 @@ class EngineConfig:
     paper_starting_balance: float = _env_float("PAPER_BALANCE", 10000.0)
     # Paper PnL থেকে প্রতি পাশে (entry+exit) কাটা ফি, bps-এ (4 bps = 0.04%)
     paper_fee_bps: float = _env_float("PAPER_FEE_BPS", 4.0)
-    paper_max_open_positions: int = _env_int("PAPER_MAX_OPEN", 10)
+    paper_max_open_positions: int = _env_int("PAPER_MAX_OPEN", 5)
+    paper_daily_loss_pct: float = _env_float("PAPER_DAILY_LOSS_PCT", 3.0)
 
     # WebSocket / stale data
     stale_data_sec: int = _env_int("STALE_DATA_SEC", 90)

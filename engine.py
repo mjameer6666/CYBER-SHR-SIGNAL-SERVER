@@ -16,14 +16,14 @@ from typing import Any
 import httpx
 
 from config import CONFIG
-from indicators import candle_features
+from indicators import candle_features, rsi as _rsi, atr_pct as _atr_pct
 
 BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://data-api.binance.vision"
 BITGET_BASE = "https://api.bitget.com"
 OKX_BASE = "https://www.okx.com"
 
-ENGINE_VERSION = "4.9.0"
+ENGINE_VERSION = "4.11.0"
 
 FUTURES_SOURCE_LABELS = {
     "bitget": "futures-bitget (Binance Futures আটকানো, দাম প্রায় একই)",
@@ -75,7 +75,9 @@ def get_futures_status() -> dict[str, Any]:
     }
 
 
-INTERVALS = ("1m", "3m", "5m", "15m")
+# আসল MTF: 4h/1h দিক, 15m সেটআপ, 5m এন্ট্রি (primary interval আলাদা হতে পারে)
+INTERVALS = ("5m", "15m", "1h", "4h")
+_MTF_WEIGHTS = {"4h": 3, "1h": 2, "15m": 1, "5m": 1}
 
 # Stablecoin/fiat base — এগুলোতে BUY/SELL সিগন্যাল ও paper ট্রেড অর্থহীন
 # (লাইভে UUSDT-তে SELL paper position খুলেছিল)। Universe থেকে বাদ।
@@ -702,6 +704,32 @@ class BinancePublic:
             return None
 
 
+# BTC ট্রেন্ড ক্যাশ (market অনুযায়ী, ২ মিনিট) — প্রতিটা altcoin-এর জন্য
+# আলাদা করে BTC ডেটা টানলে scan ধীর ও rate-limit ঝুঁকি বাড়ে।
+_btc_trend_cache: dict[str, tuple[float, int, str]] = {}
+
+
+async def btc_trend(api: "BinancePublic") -> tuple[int, str]:
+    """BTC 1h/4h ট্রেন্ড: দুটোই একদিকে হলে সেই দিক, নইলে 0 (নিরপেক্ষ)।
+    শুধু বন্ধ candle দিয়ে হিসাব (candle_features চলমান candle বাদ দেয়)।"""
+    now = time.time()
+    hit = _btc_trend_cache.get(api.market)
+    if hit and now - hit[0] < 120:
+        return hit[1], hit[2]
+    try:
+        rows_1h, rows_4h = await asyncio.gather(
+            api.klines("BTCUSDT", "1h"), api.klines("BTCUSDT", "4h"))
+        t1 = int(candle_features(rows_1h)["trend"])
+        t4 = int(candle_features(rows_4h)["trend"])
+        direction = t4 if t1 == t4 else 0
+        label = {1: "ওপরে", -1: "নিচে", 0: "নিরপেক্ষ"}[direction]
+        detail = f"BTC ট্রেন্ড (1h/4h): {label}"
+    except Exception:
+        direction, detail = 0, "BTC ট্রেন্ডের ডেটা আসেনি — ফিল্টার প্রয়োগ হয়নি"
+    _btc_trend_cache[api.market] = (now, direction, detail)
+    return direction, detail
+
+
 def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
     """Return {name: (direction in {-1,0,1}, weight)} plus _diag."""
     cfg = CONFIG
@@ -710,6 +738,9 @@ def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
     # পরিমাণ (qty) নয়, USDT মূল্য (price×qty) দিয়ে imbalance
     bid_val = sum(_safe_num(x[0]) * _safe_num(x[1]) for x in depth.get("bids", []))
     ask_val = sum(_safe_num(x[0]) * _safe_num(x[1]) for x in depth.get("asks", []))
+    best_bid = _safe_num(depth["bids"][0][0]) if depth.get("bids") else 0.0
+    best_ask = _safe_num(depth["asks"][0][0]) if depth.get("asks") else 0.0
+    spread_pct = ((best_ask - best_bid) / best_bid * 100) if best_bid > 0 and best_ask > best_bid else 0.0
     book_imbalance = (bid_val - ask_val) / (bid_val + ask_val) if bid_val + ask_val else 0.0
 
     oi_change = 0.0
@@ -734,8 +765,9 @@ def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
     )
 
     trend_dir = int(primary["trend"])
-    mtf_votes = sum(feats[tf]["trend"] for tf in INTERVALS)
-    mtf_dir = 1 if mtf_votes >= 2 else (-1 if mtf_votes <= -2 else 0)
+    # আসল MTF ওজন: 4h দিক (3), 1h দিক (2), 15m সেটআপ (1), 5m এন্ট্রি (1)
+    mtf_votes = sum(_MTF_WEIGHTS[tf] * feats[tf]["trend"] for tf in INTERVALS if tf in feats)
+    mtf_dir = 1 if mtf_votes >= 3 else (-1 if mtf_votes <= -3 else 0)
     mom_dir = int(primary["momentum"])
 
     volume_dir = 0
@@ -792,9 +824,241 @@ def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
         "taker_buy_sell": taker_buy_sell,
         "mtf_votes": mtf_votes,
         "risk_ok": bool(risk_ok),
+        "spread_pct": spread_pct,
     }
     return components
 
+
+_funding_hist_cache: dict[str, tuple[float, list[float]]] = {}
+_btc_return_cache: dict[tuple, tuple[float, float | None]] = {}
+
+
+async def funding_percentile(api: "BinancePublic", symbol: str, current: float) -> float | None:
+    """গত ~১০০ funding-এর মধ্যে এখনকার percentile (0-100); ডেটা না এলে None।"""
+    now = time.time()
+    hit = _funding_hist_cache.get(symbol)
+    hist = hit[1] if hit and now - hit[0] < 1800 else None
+    if hist is None:
+        hist = []
+        try:
+            if api.market == "futures":
+                rows = await api._get_bitget(
+                    "/api/v2/mix/market/history-fund-rate",
+                    {"symbol": symbol, "productType": "USDT-FUTURES", "pageSize": 100})
+                hist = [_safe_num(r.get("fundingRate")) for r in (rows or []) if isinstance(r, dict)]
+            else:
+                rows = await api.get("/fapi/v1/fundingRate", {"symbol": symbol, "limit": 100})
+                hist = [_safe_num(r.get("fundingRate")) for r in (rows or []) if isinstance(r, dict)]
+        except Exception:
+            hist = []
+        _funding_hist_cache[symbol] = (now, hist)
+    if len(hist) < 20:
+        return None
+    return sum(1 for x in hist if x <= current) / len(hist) * 100
+
+
+async def btc_return_12(api: "BinancePublic", interval: str) -> float | None:
+    """BTC-র 12-candle রিটার্ন % (RS হিসাবের জন্য), ২ মিনিট cache।"""
+    key = (api.market, interval)
+    now = time.time()
+    hit = _btc_return_cache.get(key)
+    if hit and now - hit[0] < 120:
+        return hit[1]
+    ret = None
+    try:
+        ret = float(candle_features(await api.klines("BTCUSDT", interval))["return_12_pct"])
+    except Exception:
+        ret = None
+    _btc_return_cache[key] = (now, ret)
+    return ret
+
+
+# ---------- প্ল্যাটফর্ম গবেষণা ফিচার (ফ্রি পাবলিক API) ----------
+_positioning_cache: dict[str, tuple[float, dict]] = {}
+_binance_stats_blocked_until = 0.0
+_fear_greed_cache: tuple[float, dict | None] = (0.0, None)
+
+
+async def positioning_panel(api: "BinancePublic", symbol: str, interval: str) -> dict:
+    """Binance ফ্রি statistics: global/top-trader long-short, taker, basis।
+
+    সার্ভার থেকে Binance Futures আটকানো (451) থাকলে একবার ব্যর্থ হয়ে
+    ১০ মিনিট আর চেষ্টা নয় (scan-এ ১০০ কয়েনে বারবার কল নয়) — তখন
+    মান None ও সৎ নোট। ফোনের সরাসরি Binance মোডে আসল মান পাওয়া যায়।
+    """
+    global _binance_stats_blocked_until
+    now = time.time()
+    hit = _positioning_cache.get(symbol)
+    if hit and now - hit[0] < 300:
+        return hit[1]
+    empty = {
+        "global_long_short": None, "top_account_long_short": None,
+        "top_position_long_short": None, "taker_buy_sell_stats": None,
+        "basis_pct": None,
+        "note": "Binance positioning ডেটা সার্ভার থেকে আসেনি/আটকানো — ফোনে সরাসরি Binance Futures চললে কার্ডে আসল মান আসবে, সাজানো মান নয়",
+    }
+    if now < _binance_stats_blocked_until:
+        return empty
+    period = interval if interval in ("5m", "15m") else "5m"
+    base = {"symbol": symbol, "period": period, "limit": 1}
+    try:
+        g, ta, tp, tk, bs = await asyncio.gather(
+            api.get("/futures/data/globalLongShortAccountRatio", base),
+            api.get("/futures/data/topLongShortAccountRatio", base),
+            api.get("/futures/data/topLongShortPositionRatio", base),
+            api.get("/futures/data/takerlongshortRatio", base),
+            api.get("/futures/data/basis",
+                    {"pair": symbol, "contractType": "PERPETUAL", "period": period, "limit": 1}),
+        )
+        def last_ratio(rows, key):
+            if isinstance(rows, list) and rows and isinstance(rows[-1], dict):
+                v = _safe_num(rows[-1].get(key), 0.0)
+                return v if v > 0 else None
+            return None
+        basis_pct = None
+        if isinstance(bs, list) and bs and isinstance(bs[-1], dict):
+            b = _safe_num(bs[-1].get("basisRate"), 0.0)
+            basis_pct = b * 100 if b else None
+        out = {
+            "global_long_short": last_ratio(g, "longShortRatio"),
+            "top_account_long_short": last_ratio(ta, "longShortRatio"),
+            "top_position_long_short": last_ratio(tp, "longShortRatio"),
+            "taker_buy_sell_stats": last_ratio(tk, "buySellRatio"),
+            "basis_pct": basis_pct,
+            "note": "Binance ফ্রি statistics (শেষ ~৩০ দিনের ডেটা, key লাগে না)",
+        }
+        if all(out[k] is None for k in out if k != "note"):
+            _binance_stats_blocked_until = now + 600
+            return empty
+        _positioning_cache[symbol] = (now, out)
+        return out
+    except Exception:
+        _binance_stats_blocked_until = now + 600
+        return empty
+
+
+async def fear_greed(api: "BinancePublic") -> dict | None:
+    """Alternative.me Fear & Greed (ফ্রি, দৈনিক) — সোশ্যাল ডেটা নয়, বাজারের মেজাজ।"""
+    global _fear_greed_cache
+    now = time.time()
+    if _fear_greed_cache[1] is not None and now - _fear_greed_cache[0] < 3600:
+        return _fear_greed_cache[1]
+    try:
+        data = await api._get_json("https://api.alternative.me/fng/", {"limit": 1})
+        row = (data.get("data") or [{}])[0]
+        out = {"value": int(_safe_num(row.get("value"))),
+               "label": str(row.get("value_classification") or "")}
+        _fear_greed_cache = (now, out)
+        return out
+    except Exception:
+        return None
+
+
+def liquidation_zones_model(price: float, open_interest_qty: float) -> dict:
+    """আনুমানিক liquidation জোন — মডেলের অনুমান, আসল অর্ডার নয়।
+
+    OI + সাধারণ leverage (10x/25x/50x) ধরে হিসাব (CoinGlass/Hyblock-এর
+    heatmap-ও একই ধরনের মডেল)। Binance আসল liquidation লেভেল দেয় না।
+    """
+    oi_usdt = open_interest_qty * price if price > 0 else 0.0
+    zones = []
+    for lev in (10, 25, 50):
+        dist = 0.9 / lev  # maintenance margin বাদে আনুমানিক দূরত্ব
+        zones.append({"side": "long", "leverage": lev,
+                      "price": price * (1 - dist), "dist_pct": -dist * 100,
+                      "est_usdt": oi_usdt / 6})
+        zones.append({"side": "short", "leverage": lev,
+                      "price": price * (1 + dist), "dist_pct": dist * 100,
+                      "est_usdt": oi_usdt / 6})
+    nearest = min(zones, key=lambda z: abs(z["dist_pct"])) if zones else None
+    return {
+        "zones": zones, "nearest": nearest, "oi_usdt_est": oi_usdt,
+        "note": "আনুমানিক মডেল (OI + 10x/25x/50x leverage অনুমান) — আসল liquidation অর্ডারের তালিকা নয়, দাম ওই জোনে টান খেতে পারে মাত্র",
+    }
+
+
+
+
+def pump_sell_analysis(rows_15m, rows_1d, change_pct: float,
+                       funding_rate: float | None = None) -> dict[str, Any]:
+    """নতুন কয়েনের পাম্প-শেষ (exhaustion) SELL হিসাব — বন্ধ candle-এ।
+
+    লক্ষণ: RSI চরম, volume কমছে, funding চরম, হাই থেকে নামতে শুরু,
+    RSI bearish ডাইভারজেন্স। SL হাইয়ের ওপরে (ATR-ভিত্তিক), TP = 1.5R।
+    আসল order নয়, লাভের গ্যারান্টি নেই — পাম্প আরও বাড়তে পারে।
+    """
+    now_ms = int(time.time() * 1000)
+    closed = [r for r in (rows_15m or []) if int(r[6]) < now_ms]
+    if len(closed) < 20:
+        return {"sell_score": 0, "label_bn": "ডেটা কম — SELL হিসাব হয়নি",
+                "signs_bn": [], "data_ok": False}
+    highs = [float(r[2]) for r in closed]
+    lows = [float(r[3]) for r in closed]
+    closes = [float(r[4]) for r in closed]
+    vols = [float(r[5]) for r in closed]
+    price = closes[-1]
+    daily_highs = [float(r[2]) for r in (rows_1d or [])] or highs
+    listing_high = max(daily_highs)
+    recent_high = max(highs[-40:])
+    dist_high_pct = (price / listing_high - 1) * 100 if listing_high else 0.0
+    rsi_v = _rsi(closes)
+    atr_v = _atr_pct(highs, lows, closes)
+    avg_vol = sum(vols[-21:-1]) / 20 if len(vols) >= 21 else (sum(vols[:-1]) / max(len(vols) - 1, 1))
+    vol_ratio = vols[-1] / avg_vol if avg_vol else 0.0
+    vol_recent = sum(vols[-3:]) / 3
+    vol_before = sum(vols[-13:-3]) / 10 if len(vols) >= 13 else avg_vol
+    score = 0
+    signs: list[str] = []
+    if change_pct >= 50:
+        score += 10; signs.append(f"২৪ ঘণ্টায় প্রচুর হাই (+{change_pct:.0f}%)")
+    elif change_pct >= 20:
+        score += 5; signs.append(f"২৪ ঘণ্টায় অনেক উঠেছে (+{change_pct:.0f}%)")
+    if rsi_v >= 75:
+        score += 25; signs.append(f"RSI চরম ({rsi_v:.0f}) — কেনার ভিড় শেষের দিকে")
+    elif rsi_v >= 65:
+        score += 15; signs.append(f"RSI বেশি ({rsi_v:.0f})")
+    if vol_before > 0 and vol_recent < vol_before * 0.6:
+        score += 20; signs.append("Volume কমছে — পাম্পের জোর কমছে")
+    elif vol_ratio < 0.8:
+        score += 10; signs.append(f"Volume দুর্বল ({vol_ratio:.2f}x)")
+    if funding_rate is not None and funding_rate >= CONFIG.funding_extreme:
+        score += 20; signs.append(f"Funding চরম ({funding_rate*100:.3f}%) — BUY ভিড় বেশি")
+    elif funding_rate is not None and funding_rate >= 0.0002:
+        score += 10; signs.append(f"Funding বেশি ({funding_rate*100:.3f}%)")
+    dropping = len(closes) >= 2 and closes[-1] < closes[-2]
+    if dist_high_pct <= -3 and dropping:
+        score += 20; signs.append(f"হাই থেকে {abs(dist_high_pct):.1f}% নেমে এসেছে — নামতে শুরু করেছে")
+    elif dist_high_pct <= -1:
+        score += 10; signs.append(f"হাই থেকে {abs(dist_high_pct):.1f}% নিচে")
+    if len(closes) >= 30:
+        rsi_prev = _rsi(closes[:-10])
+        if highs[-1] >= max(highs[-20:-10]) and rsi_v < rsi_prev - 3:
+            score += 15; signs.append("RSI bearish ডাইভারজেন্স — দাম হাই, জোর কম")
+    score = min(100, score)
+    if score >= 60 and len(signs) >= 3:
+        label = "পাম্প শেষ — SELL"
+    elif score >= 40:
+        label = "SELL নজরে রাখো"
+    else:
+        label = "এখনো নয় — WAIT"
+    sl_pct = min(8.0, max(0.5, 1.2 * atr_v)) if atr_v > 0 else 2.0
+    sl_price = max(recent_high * 1.002, listing_high * 1.002 if dist_high_pct > -5 else 0,
+                   price * (1 + sl_pct / 100))
+    risk = sl_price - price
+    tp_price = max(price - 1.5 * risk, price * 0.5)
+    return {
+        "sell_score": score, "label_bn": label, "signs_bn": signs,
+        "data_ok": True, "price": price, "rsi": round(rsi_v, 1),
+        "atr_pct": round(atr_v, 3), "volume_ratio": round(vol_ratio, 2),
+        "listing_high": listing_high,
+        "dist_from_high_pct": round(dist_high_pct, 2),
+        "funding_rate": funding_rate,
+        "entry_price": price, "sl_price": sl_price, "tp_price": tp_price,
+        "sl_pct": round((sl_price / price - 1) * 100, 2) if price else 0.0,
+        "tp_pct": round((1 - tp_price / price) * 100, 2) if price else 0.0,
+        "warning_bn": ("⚠️ নতুন কয়েনে ঝুঁকি বেশি — পাম্প আরও বাড়তে পারে। "
+                       "স্টপ লস ছাড়া SELL নয়, লাভের গ্যারান্টি নেই। আসল order অ্যাপ পাঠায় না।"),
+    }
 
 async def analyze_symbol(
     api: BinancePublic,
@@ -804,11 +1068,13 @@ async def analyze_symbol(
 ) -> dict[str, Any]:
     async with sem:
         try:
+            # বন্ধ candle-ই শুধু: candle_features চলমান (repaint) candle বাদ দেয়
+            fetch_tfs = list(dict.fromkeys([interval, *INTERVALS]))
             kline_sets = await asyncio.gather(
-                *(api.klines(symbol, tf) for tf in INTERVALS)
+                *(api.klines(symbol, tf) for tf in fetch_tfs)
             )
             feats = {
-                tf: candle_features(rows) for tf, rows in zip(INTERVALS, kline_sets)
+                tf: candle_features(rows) for tf, rows in zip(fetch_tfs, kline_sets)
             }
             primary = feats[interval]
             deep = await api.deep_data(symbol, interval)
@@ -849,6 +1115,108 @@ async def analyze_symbol(
             if diag.get("risk_ok"):
                 aligned += 1
 
+            # ---- v4.11.0 ফিল্টার ও সতর্কতা ----
+            warnings: list[str] = []
+            blocked = False
+            # ভলিউম + লিকুইডিটি: spread বেশি বা volume শুকিয়ে গেলে সিগন্যাল নয়
+            if diag.get("spread_pct", 0) > 0.15:
+                blocked = True
+                warnings.append(f"⚠️ Spread বেশি ({diag['spread_pct']:.2f}%) — লিকুইডিটি কম, সিগন্যাল বন্ধ")
+            if primary["volume_ratio"] < 0.4:
+                blocked = True
+                warnings.append(f"⚠️ Volume শুকিয়ে গেছে ({primary['volume_ratio']:.2f}x) — সিগন্যাল বন্ধ")
+            # ফান্ডিং + OI একসঙ্গে: দাম ও OI বিপরীত দিকে গেলে টেকসই নয়
+            ret4 = primary.get("return_4_pct", 0)
+            if direction == "BUY" and ret4 > 0.3 and diag["oi_change"] < -0.5:
+                score = max(0, score - 5)
+                warnings.append("⚠️ দাম বাড়ছে কিন্তু Open Interest কমছে — শর্ট কভারিং হতে পারে, টেকসই নয় (score -5)")
+            if direction == "SELL" and ret4 < -0.3 and diag["oi_change"] < -0.5:
+                score = max(0, score - 5)
+                warnings.append("⚠️ দাম কমছে কিন্তু Open Interest-ও কমছে — লং বন্ধের চাপ হতে পারে, টেকসই নয় (score -5)")
+            if abs(diag["funding"]) > CONFIG.funding_extreme and diag["oi_change"] > 0.5:
+                warnings.append("⚠️ Funding চরম ও OI বাড়ছে — ভিড় বেশি, হঠাৎ উল্টো ঝাঁকুনির ঝুঁকি")
+            # BTC ট্রেন্ড ফিল্টার: বাজারের বিরুদ্ধে altcoin সিগন্যাল বন্ধ
+            btc_dir, btc_detail = (0, "BTC নিজেই — ফিল্টার প্রযোজ্য নয়") if symbol == "BTCUSDT" else await btc_trend(api)
+            if btc_dir == -1 and direction == "BUY":
+                blocked = True
+                warnings.append("⛔ BTC 1h/4h ডাউনট্রেন্ডে — altcoin BUY বন্ধ (বাজারের বিরুদ্ধে সিগন্যাল)")
+            if btc_dir == 1 and direction == "SELL":
+                blocked = True
+                warnings.append("⛔ BTC 1h/4h আপট্রেন্ডে — altcoin SELL বন্ধ (বাজারের বিরুদ্ধে সিগন্যাল)")
+
+            # Regime: ADX + EMA21 ঢাল
+            slope = primary.get("ema21_slope_pct", 0)
+            if primary.get("adx", 0) >= 25 and abs(slope) >= 0.05:
+                regime_bn = "ট্রেন্ডিং (ওপরে)" if slope > 0 else "ট্রেন্ডিং (নিচে)"
+            elif primary.get("adx", 0) < 20 or abs(slope) < 0.02:
+                regime_bn = "সাইডওয়ে (পাশাপাশি)"
+            else:
+                regime_bn = "দুর্বল ট্রেন্ড"
+            if regime_bn.startswith("সাইডওয়ে") and primary.get("breakout", 0) != 0 and (
+                (direction == "BUY" and primary["breakout"] > 0)
+                or (direction == "SELL" and primary["breakout"] < 0)):
+                score = max(0, score - 5)
+                warnings.append("⚠️ সাইডওয়ে বাজারে breakout প্রায়ই ভুয়া হয় — সিগন্যাল দুর্বল ধরা হলো (score -5)")
+            # Funding percentile
+            funding_pctile = await funding_percentile(api, symbol, diag["funding"])
+            if funding_pctile is not None and funding_pctile >= 90:
+                warnings.append(f"⚠️ Funding ইতিহাসের {funding_pctile:.0f} percentile-এ — BUY ভিড় চরম, হঠাৎ উল্টো ঝাঁকুনির ঝুঁকি")
+                if direction == "BUY":
+                    score = max(0, score - 3)
+            if funding_pctile is not None and funding_pctile <= 10:
+                warnings.append(f"⚠️ Funding ইতিহাসের {funding_pctile:.0f} percentile-এ — SELL ভিড় চরম, হঠাৎ ওপরে ঝাঁকুনির ঝুঁকি")
+                if direction == "SELL":
+                    score = max(0, score - 3)
+            # আপেক্ষিক শক্তি BTC-র তুলনায় (12 candle)
+            if symbol == "BTCUSDT":
+                rs_vs_btc = 0.0
+            else:
+                btc_ret = await btc_return_12(api, interval)
+                rs_vs_btc = (primary.get("return_12_pct", 0) - btc_ret) if btc_ret is not None else None
+            if rs_vs_btc is not None and direction == "BUY" and rs_vs_btc < -2.0:
+                score = max(0, score - 3)
+                warnings.append(f"⚠️ BTC-র তুলনায় দুর্বল (RS {rs_vs_btc:+.1f}%) — BUY সিগন্যাল দুর্বল (score -3)")
+            if rs_vs_btc is not None and direction == "SELL" and rs_vs_btc > 2.0:
+                score = max(0, score - 3)
+                warnings.append(f"⚠️ BTC-র তুলনায় শক্তিশালী (RS {rs_vs_btc:+.1f}%) — SELL সিগন্যাল দুর্বল (score -3)")
+
+            # ---- প্ল্যাটফর্ম গবেষণা ফিচার (ফ্রি ডেটা) ----
+            positioning = await positioning_panel(api, symbol, interval)
+            fg = await fear_greed(api)
+            gls = positioning.get("global_long_short")
+            tls = positioning.get("top_position_long_short") or positioning.get("top_account_long_short")
+            if gls is not None and gls >= 2.5:
+                warnings.append(f"⚠️ Long/Short ratio {gls:.2f} — BUY ভিড় অনেক বেশি, হঠাৎ উল্টো ঝাঁকুনির ঝুঁকি")
+                if direction == "BUY":
+                    score = max(0, score - 3)
+            if gls is not None and gls <= 0.4:
+                warnings.append(f"⚠️ Long/Short ratio {gls:.2f} — SELL ভিড় অনেক বেশি, হঠাৎ ওপরে ঝাঁকুনির ঝুঁকি")
+                if direction == "SELL":
+                    score = max(0, score - 3)
+            if gls is not None and tls is not None and abs(tls - gls) >= 0.8:
+                warnings.append(
+                    f"🐋 বড় ট্রেডার (top) ratio {tls:.2f} বনাম সবার {gls:.2f} — "
+                    + ("বড়রা তুলনায় বেশি BUY দিকে" if tls > gls else "বড়রা তুলনায় বেশি SELL দিকে"))
+            cvd_pct = primary.get("cvd_20_pct", 0.0)
+            cvd_real = bool(primary.get("taker_data_real"))
+            if cvd_real and direction == "BUY" and primary.get("return_12_pct", 0) > 0.5 and cvd_pct < -2:
+                score = max(0, score - 3)
+                warnings.append("⚠️ দাম বাড়লেও CVD (taker delta) নিচে — কেনার আসল চাপ নেই, সিগন্যাল দুর্বল (score -3)")
+            if cvd_real and direction == "SELL" and primary.get("return_12_pct", 0) < -0.5 and cvd_pct > 2:
+                score = max(0, score - 3)
+                warnings.append("⚠️ দাম কমলেও CVD (taker delta) ওপরে — বেচার আসল চাপ নেই, সিগন্যাল দুর্বল (score -3)")
+            if fg is not None and fg["value"] <= 20 and direction == "SELL":
+                warnings.append(f"😱 Fear & Greed {fg['value']} ({fg['label']}) — চরম ভয়ে SELL-এ হঠাৎ উল্টো লাফের ঝুঁকি")
+            if fg is not None and fg["value"] >= 80 and direction == "BUY":
+                warnings.append(f"🤑 Fear & Greed {fg['value']} ({fg['label']}) — চরম লোভে BUY-তে হঠাৎ পড়ার ঝুঁকি")
+            liq = liquidation_zones_model(primary["close"], diag.get("open_interest", 0.0))
+            nearest_liq = liq.get("nearest") or {}
+            if nearest_liq and abs(nearest_liq.get("dist_pct", 99)) <= 2.0:
+                warnings.append(
+                    f"🧲 কাছেই আনুমানিক liquidation জোন ({nearest_liq.get('side')} "
+                    f"{nearest_liq.get('leverage')}x, {nearest_liq.get('dist_pct', 0):+.1f}%) — "
+                    "মডেলের অনুমান, আসল অর্ডার নয়")
+
             mtf_dir = components["multi_timeframe"][0]
             # MTF একই দিকে হলে সবচেয়ে ভালো; বিপরীত দিকে হলে সিগন্যাল নয়।
             # মাঝামাঝি (0) হলে score/aligned দিয়েই সিদ্ধান্ত।
@@ -858,6 +1226,7 @@ async def analyze_symbol(
                 if score >= CONFIG.min_score
                 and aligned >= CONFIG.min_aligned
                 and mtf_ok
+                and not blocked
                 else "WAIT"
             )
             if signal != "WAIT" and score >= CONFIG.strong_score:
@@ -871,15 +1240,34 @@ async def analyze_symbol(
                 if signal != "WAIT"
                 else f"শর্ত মেলেনি: score {score}/{CONFIG.min_score}, aligned {aligned}/{CONFIG.min_aligned}"
                 + (", MTF বিপরীতে" if not mtf_ok else "")
+                + (", ফিল্টারে আটকেছে" if blocked else "")
             )
+            smart_alerts: list[str] = []
+            if signal != "WAIT" and score >= 80:
+                smart_alerts.append(f"🔔 Score ৮০+ শক্ত সিগন্যাল: {symbol} {signal} (Score {score})")
+            if primary.get("retest", 0) == 1:
+                smart_alerts.append(f"🔔 Breakout retest (ওপরে): {symbol} ভাঙা level ধরে আছে — BUY সেটআপ দেখো")
+            if primary.get("retest", 0) == -1:
+                smart_alerts.append(f"🔔 Breakout retest (নিচে): {symbol} ভাঙা level-এর নিচে আটকে — SELL সেটআপ দেখো")
+            if primary.get("divergence", 0) == 1:
+                smart_alerts.append(f"🔔 RSI bullish ডাইভারজেন্স: {symbol} দাম নিচে কিন্তু RSI ওপরে — উল্টো ঘোরার ইঙ্গিত হতে পারে")
+            if primary.get("divergence", 0) == -1:
+                smart_alerts.append(f"🔔 RSI bearish ডাইভারজেন্স: {symbol} দাম ওপরে কিন্তু RSI নিচে — দুর্বল হওয়ার ইঙ্গিত হতে পারে")
             price = primary["close"]
+            # v4.11.0 ATR-ভিত্তিক SL/TP: SL = 1.2 x ATR% (সীমা 0.5-3%), TP = 1.5R
+            atr_now = primary.get("atr_pct") or 0.0
+            sl_pct = min(3.0, max(0.5, 1.2 * atr_now)) if atr_now > 0 else CONFIG.paper_sl_pct
+            tp_pct = sl_pct * 1.5
             if direction == "BUY":
-                sl_price = price * (1 - CONFIG.paper_sl_pct / 100)
-                tp_price = price * (1 + CONFIG.paper_tp_pct / 100)
+                sl_price = price * (1 - sl_pct / 100)
+                tp_price = price * (1 + tp_pct / 100)
             else:
-                sl_price = price * (1 + CONFIG.paper_sl_pct / 100)
-                tp_price = price * (1 - CONFIG.paper_tp_pct / 100)
+                sl_price = price * (1 + sl_pct / 100)
+                tp_price = price * (1 - tp_pct / 100)
 
+            # পজিশন সাইজ: paper ব্যালেন্স ধরে ঝুঁকি % অনুযায়ী (আসল order নয়)
+            risk_usdt = CONFIG.paper_starting_balance * CONFIG.paper_risk_pct / 100
+            pos_usdt = min(CONFIG.paper_starting_balance, risk_usdt / (sl_pct / 100)) if sl_pct > 0 else 0.0
             return {
                 "symbol": symbol,
                 "signal": signal,
@@ -941,7 +1329,30 @@ async def analyze_symbol(
                     else 100
                 ),
                 "data_source": api.data_source_for(symbol),
-                "candle_policy": "closed candles only",
+                "candle_policy": "closed candles only (repaint বন্ধ)",
+                "warnings_bn": warnings,
+                "regime_bn": regime_bn,
+                "ema21_slope_pct": round(slope, 3),
+                "funding_percentile": (round(funding_pctile, 1) if funding_pctile is not None else None),
+                "rs_vs_btc_pct": (round(rs_vs_btc, 2) if rs_vs_btc is not None else None),
+                "smart_alerts_bn": smart_alerts,
+                "cooldown_note": "একই কয়েনে একই দিকে ৪ ঘণ্টা cooldown — অ্যাপের journal-এ বারবার entry/অ্যালার্ট নয়",
+                "btc_trend": btc_detail,
+                "btc_trend_dir": btc_dir,
+                "spread_pct": round(diag.get("spread_pct", 0), 3),
+                "mtf_detail": {tf: feats[tf]["trend"] for tf in INTERVALS if tf in feats},
+                "suggested_position_usdt": round(pos_usdt, 2),
+                "suggested_qty": (pos_usdt / price) if price else 0.0,
+                "position_size_note": f"Paper ব্যালেন্স {CONFIG.paper_starting_balance:.0f} USDT, ঝুঁকি {CONFIG.paper_risk_pct}% ধরে হিসাব — আসল order নয়",
+                "news_warning": "খবর/token unlock-এর ফ্রি ডেটা নেই — বড় খবরের আগে নিজে যাচাই করুন",
+                "positioning": positioning,
+                "fear_greed": fg,
+                "cvd_20_pct": (round(cvd_pct, 2) if cvd_real else None),
+                "cvd_note": ("শেষ ২০ বন্ধ candle-এর taker delta যোগফল (ভলিউমের %)"
+                             if cvd_real else
+                             "CVD ডেটা এই উৎসে নেই (Bitget/OKX candle-এ taker ভাগ নেই) — ফোনে সরাসরি Binance চললে আসবে"),
+                "liquidation_zones": liq,
+                "paid_data_note": "অন্য এক্সচেঞ্জের সম্মিলিত OI/liquidation, on-chain flow, আসল সোশ্যাল সেন্টিমেন্ট, options GEX — এগুলোর ফ্রি ডেটা নেই (পেইড), তাই দেখানো হয় না। API key অন্যের সার্ভারে দিয়ো না।",
                 "engine_version": ENGINE_VERSION,
             }
         except Exception as exc:

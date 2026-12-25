@@ -162,6 +162,13 @@ def candle_features(rows: list[list[Any]], now_ms: int | None = None) -> dict[st
     avg_vol = sum(vols[-21:-1]) / 20 if len(vols) >= 21 else sum(vols[:-1]) / max(len(vols) - 1, 1)
     vol_ratio = vols[-1] / avg_vol if avg_vol else 0.0
     taker_ratio = taker_buy_quote[-1] / qvols[-1] if qvols[-1] else 0.5
+    # CVD/delta (footprint-এর সরল রূপ): প্রতি candle delta = taker buy - taker sell (quote)
+    deltas = [2 * tb - q for tb, q in zip(taker_buy_quote, qvols)]
+    cvd_20 = sum(deltas[-20:])
+    cvd_20_vol = sum(qvols[-20:])
+    cvd_20_pct = cvd_20 / cvd_20_vol * 100 if cvd_20_vol else 0.0
+    # taker ডেটা নিরপেক্ষ (Bitget/OKX candle-এ অর্ধেক ধরা) হলে CVD অর্থহীন
+    taker_data_real = any(abs(tb * 2 - q) > 1e-9 for tb, q in zip(taker_buy_quote[-20:], qvols[-20:]))
 
     recent_high = max(highs[-21:-1])
     recent_low = min(lows[-21:-1])
@@ -178,6 +185,23 @@ def candle_features(rows: list[list[Any]], now_ms: int | None = None) -> dict[st
         else (-1.0 if rsi_v <= 45 and hist < 0 else 0.0)
     )
 
+    ema21_prev = ema(closes[:-5], 21) if len(closes) > 26 else ema21
+    ema21_slope_pct = (ema21 / ema21_prev - 1) * 100 if ema21_prev else 0.0
+    # RSI ডাইভারজেন্স: দাম নতুন নিচে কিন্তু RSI ওপরে = +1, উল্টোটা -1
+    divergence = 0.0
+    if len(closes) >= 30:
+        rsi_prev = rsi(closes[:-10])
+        if lows[-1] < min(lows[-20:-10]) and rsi_v > rsi_prev + 3:
+            divergence = 1.0
+        elif highs[-1] > max(highs[-20:-10]) and rsi_v < rsi_prev - 3:
+            divergence = -1.0
+    # Breakout retest: ভাঙা level-এর কাছে ফিরে ধরে আছে কিনা
+    lvl_high = max(highs[-31:-11]); lvl_low = min(lows[-31:-11])
+    retest = 0.0
+    if any(c > lvl_high for c in closes[-11:-1]) and lvl_high <= closes[-1] <= lvl_high * 1.003:
+        retest = 1.0
+    elif any(c < lvl_low for c in closes[-11:-1]) and lvl_low * 0.997 <= closes[-1] <= lvl_low:
+        retest = -1.0
     body = abs(closes[-1] - opens[-1])
     rng = max(highs[-1] - lows[-1], 1e-12)
     return {
@@ -202,11 +226,18 @@ def candle_features(rows: list[list[Any]], now_ms: int | None = None) -> dict[st
         "macd_hist": hist,
         "volume_ratio": vol_ratio,
         "taker_buy_ratio": taker_ratio,
+        "delta_last_quote": deltas[-1] if deltas else 0.0,
+        "cvd_20_quote": cvd_20,
+        "cvd_20_pct": cvd_20_pct,
+        "taker_data_real": 1.0 if taker_data_real else 0.0,
         "atr_pct": atr,
         "adx": adx_v,
         "vwap": vwap,
         "price_vs_vwap_pct": price_vs_vwap,
         "breakout": breakout,
+        "ema21_slope_pct": ema21_slope_pct,
+        "divergence": divergence,
+        "retest": retest,
         "trend": trend,
         "momentum": momentum,
         "opens": opens,
