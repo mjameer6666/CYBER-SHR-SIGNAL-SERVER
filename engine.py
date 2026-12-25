@@ -10,7 +10,12 @@
 """
 from __future__ import annotations
 import asyncio
+import html as _html
+import re
 import time
+import xml.etree.ElementTree as _ET
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -23,7 +28,7 @@ SPOT_BASE = "https://data-api.binance.vision"
 BITGET_BASE = "https://api.bitget.com"
 OKX_BASE = "https://www.okx.com"
 
-ENGINE_VERSION = "4.15.0"
+ENGINE_VERSION = "4.16.0"
 
 FUTURES_SOURCE_LABELS = {
     "bitget": "Bitget ডেটা (দাম প্রায় একই)",
@@ -1102,6 +1107,174 @@ async def fear_greed(api: "BinancePublic") -> dict | None:
     return await _singleflight(("fear_greed",), _fetch)
 
 
+
+# ---------- ফ্রি খবর (RSS, key লাগে না) ----------
+# যাচাই করা ফ্রি উৎস (2026-12-25): CoinTelegraph, Decrypt, The Block,
+# CryptoSlate — সব public RSS। CoinDesk/CryptoPanic/Binance announcement
+# RSS আটকানো/বন্ধ বলে নেওয়া হয়নি। সাজানো খবর নয়: শিরোনাম+উৎস+সময়।
+NEWS_FEEDS = (
+    ("CoinTelegraph", "https://cointelegraph.com/rss"),
+    ("Decrypt", "https://decrypt.co/feed"),
+    ("The Block", "https://www.theblock.co/rss.xml"),
+    ("CryptoSlate", "https://cryptoslate.com/feed/"),
+)
+# ticker -> খবরে ব্যবহৃত নাম (শুধু মিল খোঁজার জন্য)
+COIN_NAMES = {
+    "BTC": ("bitcoin",), "ETH": ("ethereum", "ether"), "SOL": ("solana",),
+    "XRP": ("xrp", "ripple"), "DOGE": ("dogecoin",), "ADA": ("cardano",),
+    "BNB": ("bnb", "binance coin"), "AVAX": ("avalanche",),
+    "LINK": ("chainlink",), "DOT": ("polkadot",), "MATIC": ("polygon",),
+    "POL": ("polygon",), "LTC": ("litecoin",), "BCH": ("bitcoin cash",),
+    "NEAR": ("near protocol",), "UNI": ("uniswap",), "ATOM": ("cosmos",),
+    "XLM": ("stellar",), "ETC": ("ethereum classic",),
+    "FIL": ("filecoin",), "ARB": ("arbitrum",), "OP": ("optimism",),
+    "INJ": ("injective",), "SUI": ("sui",), "APT": ("aptos",),
+    "PEPE": ("pepe",), "SHIB": ("shiba",), "TRX": ("tron",),
+    "TON": ("toncoin",), "HBAR": ("hedera",), "VET": ("vechain",),
+    "AAVE": ("aave",), "MKR": ("maker",), "GRT": ("the graph",),
+    "ALGO": ("algorand",), "FTM": ("fantom",), "SAND": ("sandbox",),
+    "MANA": ("decentraland",), "AXS": ("axie",), "THETA": ("theta",),
+    "EOS": ("eos",), "XTZ": ("tezos",), "FLOW": ("flow",),
+    "IMX": ("immutable",), "STX": ("stacks",), "RUNE": ("thorchain",),
+    "KAS": ("kaspa",), "TIA": ("celestia",), "SEI": ("sei",),
+    "WLD": ("worldcoin", "world coin"), "JUP": ("jupiter",),
+    "PYTH": ("pyth",), "ENA": ("ethena",), "ONDO": ("ondo",),
+    "RENDER": ("render",), "RNDR": ("render",), "FET": ("fetch.ai",),
+    "TAO": ("bittensor",), "HYPE": ("hyperliquid",), "ZEC": ("zcash",),
+    "XMR": ("monero",), "DASH": ("dash",), "CRV": ("curve",),
+    "LDO": ("lido",), "SNX": ("synthetix",), "COMP": ("compound",),
+    "SUSHI": ("sushiswap",), "1INCH": ("1inch",), "ENS": ("ethereum name",),
+    "DYDX": ("dydx",), "GMX": ("gmx",), "PENDLE": ("pendle",),
+    "STRK": ("starknet",), "ZK": ("zksync",), "WIF": ("dogwifhat",),
+    "BONK": ("bonk",), "FLOKI": ("floki",), "NEIRO": ("neiro",),
+    "POPCAT": ("popcat",), "MEW": ("cat in a dogs world",),
+    "ORDI": ("ordinals",), "SATS": ("sats",), "NOT": ("notcoin",),
+    "DOGS": ("dogs",), "HMSTR": ("hamster kombat",), "CATI": ("catizen",),
+    "EIGEN": ("eigenlayer",), "ETHFI": ("ether.fi",),
+    "SUPER": ("superfarm",), "POWR": ("power ledger",),
+    "GALA": ("gala",), "CHZ": ("chiliz",), "APE": ("apecoin",),
+    "BLUR": ("blur",), "MASK": ("mask network",), "CFX": ("conflux",),
+    "KAVA": ("kava",), "ROSE": ("oasis",), "ZIL": ("zilliqa",),
+    "IOTA": ("iota",), "NEO": ("neo",), "QTUM": ("qtum",),
+    "WAVES": ("waves",), "ONT": ("ontology",), "ZRX": ("0x",),
+    "BAT": ("basic attention",), "ENJ": ("enjin",), "ONE": ("harmony",),
+    "CELO": ("celo",), "ANKR": ("ankr",), "AUDIO": ("audius",),
+    "SKL": ("skale",), "LRC": ("loopring",), "OMG": ("omg",),
+    "DGB": ("digibyte",), "RVN": ("ravencoin",), "ICX": ("icon",),
+    "KSM": ("kusama",), "BAND": ("band protocol",), "OCEAN": ("ocean",),
+    "NMR": ("numeraire",), "STORJ": ("storj",), "AR": ("arweave",),
+    "AKT": ("akash",), "GLM": ("golem",), "CVC": ("civic",),
+    "STMX": ("stormx",), "LPT": ("livepeer",), "RAD": ("radicle",),
+    "REQ": ("request",), "TRB": ("tellor",), "MLN": ("enzyme",),
+    "PAXG": ("pax gold",), "USDC": ("usdc", "circle"),
+    "USDT": ("usdt", "tether"),
+}
+_news_cache: tuple[float, list[dict]] = (0.0, [])
+
+
+def _age_bn(ts: float) -> str:
+    mins = max(0, int((time.time() - ts) / 60))
+    if mins < 60:
+        return f"{mins} মিনিট আগে"
+    hours = mins // 60
+    if hours < 24:
+        return f"{hours} ঘণ্টা আগে"
+    return f"{hours // 24} দিন আগে"
+
+
+def _parse_rss(xml_text: str, source: str) -> list[dict]:
+    items = []
+    try:
+        root = _ET.fromstring(xml_text)
+    except Exception:
+        return items
+    for node in root.iter("item"):
+        title = _html.unescape((node.findtext("title") or "").strip())
+        if not title:
+            continue
+        desc = _html.unescape(re.sub(r"<[^>]+>", " ", node.findtext("description") or ""))
+        link = (node.findtext("link") or "").strip()
+        ts = 0.0
+        raw_date = node.findtext("pubDate") or ""
+        try:
+            dt = parsedate_to_datetime(raw_date)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ts = dt.timestamp()
+        except Exception:
+            ts = 0.0
+        items.append({"title": title[:160], "source": source, "link": link,
+                      "ts": ts, "text": (title + " " + desc).lower()})
+    return items
+
+
+async def _fetch_news(api: "BinancePublic") -> list[dict]:
+    global _news_cache
+    now = time.time()
+    if now < _news_cache[0] and _news_cache[1]:
+        return _news_cache[1]
+
+    async def _one(source: str, url: str) -> list[dict]:
+        try:
+            async with _get_http_sem():
+                resp = await api.client.get(
+                    url, timeout=8,
+                    headers={"User-Agent": "Mozilla/5.0 CYBER-SHR-Signal"})
+            resp.raise_for_status()
+            return _parse_rss(resp.text, source)
+        except Exception:
+            return []
+
+    async def _fetch():
+        global _news_cache
+        parts = await asyncio.gather(*(_one(s, u) for s, u in NEWS_FEEDS))
+        items = [it for part in parts for it in part]
+        items.sort(key=lambda x: x["ts"], reverse=True)
+        if items:
+            _news_cache = (time.time() + 900, items[:200])  # ১৫ মিনিট cache
+        else:
+            # ব্যর্থ হলে পুরোনো cache-ই থাকুক, ৫ মিনিট পর আবার চেষ্টা
+            _news_cache = (time.time() + 300, _news_cache[1])
+        return _news_cache[1]
+
+    return await _singleflight(("news_rss",), _fetch)
+
+
+async def news_for_symbol(api: "BinancePublic", symbol: str) -> dict:
+    """কয়েনের নামে সাম্প্রতিক খবর (ফ্রি RSS)। না থাকলে সৎ লেখা।"""
+    base = re.sub(r"(USDT|USDC|USD|PERP)$", "", symbol.upper())
+    base = re.sub(r"^1000", "", base)
+    names = COIN_NAMES.get(base, ())
+    # ticker নিজে: ছোট/সাধারণ শব্দ হলে শুধু নাম দিয়ে মিল (ভুল মিল এড়াতে)
+    terms = list(names)
+    if len(base) >= 3 and base.lower() not in ("one", "flow", "super", "near", "mask", "rose", "dash", "dogs", "sats", "not", "ape", "blur", "render", "waves", "audio", "req", "ar", "op"):
+        terms.append(base.lower())
+    try:
+        items = await _fetch_news(api)
+    except Exception:
+        items = []
+    if not items:
+        return {"items": [], "note_bn": "খবর আনা যায়নি (ফ্রি RSS সাড়া দেয়নি) — বড় খবরে নিজে দেখো",
+                "sources": [s for s, _ in NEWS_FEEDS]}
+    matched = []
+    patterns = [re.compile(r"\b" + re.escape(t) + r"\b") for t in terms]
+    cutoff = time.time() - 48 * 3600
+    for it in items:
+        if it["ts"] and it["ts"] < cutoff:
+            continue
+        if any(pat.search(it["text"]) for pat in patterns):
+            matched.append(it)
+        if len(matched) >= 3:
+            break
+    out = [{"title": m["title"], "source": m["source"],
+            "age_bn": _age_bn(m["ts"]) if m["ts"] else "", "link": m["link"]}
+           for m in matched]
+    note = ("" if out else f"আজ {base}-এর বড় খবর নেই (ফ্রি RSS-এ)")
+    return {"items": out, "note_bn": note,
+            "sources": [s for s, _ in NEWS_FEEDS]}
+
+
 def liquidation_zones_model(price: float, open_interest_qty: float) -> dict:
     """আনুমানিক liquidation জোন — মডেলের অনুমান, আসল অর্ডার নয়।
 
@@ -1221,7 +1394,7 @@ async def analyze_symbol(
             # Fear&Greed/BTC ট্রেন্ড পরপর আসত বলে scan ধীর হতো)।
             fetch_tfs = list(dict.fromkeys([interval, *INTERVALS]))
             is_btc = symbol == "BTCUSDT"
-            (kline_sets, deep, btc_pair, btc_ret, fg) = await asyncio.gather(
+            (kline_sets, deep, btc_pair, btc_ret, fg, news) = await asyncio.gather(
                 asyncio.gather(*(api.klines(symbol, tf) for tf in fetch_tfs)),
                 api.deep_data(symbol, interval),
                 (asyncio.sleep(0, result=(0, "BTC নিজেই — ফিল্টার প্রযোজ্য নয়"))
@@ -1229,6 +1402,7 @@ async def analyze_symbol(
                 (asyncio.sleep(0, result=None) if is_btc
                  else btc_return_12(api, interval)),
                 fear_greed(api),
+                news_for_symbol(api, symbol),
             )
             feats = {
                 tf: candle_features(rows) for tf, rows in zip(fetch_tfs, kline_sets)
@@ -1563,7 +1737,8 @@ async def analyze_symbol(
                 "suggested_position_usdt": round(pos_usdt, 2),
                 "suggested_qty": (pos_usdt / price) if price else 0.0,
                 "position_size_note": f"Paper {CONFIG.paper_starting_balance:.0f} USDT, ঝুঁকি {CONFIG.paper_risk_pct}% — আসল order নয়",
-                "news_warning": "খবরের ডেটা ফ্রি নেই — বড় খবরে নিজে দেখো",
+                "news": news,
+                "news_warning": news.get("note_bn", ""),
                 "positioning": positioning,
                 "fear_greed": fg,
                 "cvd_20_pct": (round(cvd_pct, 2) if cvd_real else None),
