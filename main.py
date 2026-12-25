@@ -225,7 +225,9 @@ async def _run_scan(interval, universe_limit, concurrency, min_score,
         results = [r for r in results if r.get("signal") == signal_filter]
     if min_score > 0:
         results = [r for r in results if (r.get("score") or 0) >= min_score]
-    results.sort(key=lambda x: (x.get("signal") != "WAIT", x.get("score", 0)), reverse=True)
+    results.sort(key=lambda x: (x.get("signal") != "WAIT",
+                                x.get("early_level") in ("PREPARE", "EARLY"),
+                                x.get("score", 0)), reverse=True)
 
     generated_at = int(time.time() * 1000)
     elapsed = round(time.time() - started, 2)

@@ -28,7 +28,7 @@ SPOT_BASE = "https://data-api.binance.vision"
 BITGET_BASE = "https://api.bitget.com"
 OKX_BASE = "https://www.okx.com"
 
-ENGINE_VERSION = "4.16.0"
+ENGINE_VERSION = "4.17.0"
 
 FUTURES_SOURCE_LABELS = {
     "bitget": "Bitget ডেটা (দাম প্রায় একই)",
@@ -1381,6 +1381,127 @@ def pump_sell_analysis(rows_15m, rows_1d, change_pct: float,
                        "স্টপ লস ছাড়া SELL নয়, লাভের গ্যারান্টি নেই। আসল order অ্যাপ পাঠায় না।"),
     }
 
+def _early_warning(primary: dict, feats: dict, direction: str,
+                   score: int) -> dict:
+    """আগাম সতর্কতা + 'দেরি হয়ে গেছে' যাচাই (শুধু বন্ধ candle)।
+
+    সমস্যা: Score-এর বড় ওজন ট্রেন্ড/গতি/MTF-তে — এগুলো দাম ওঠার
+    পরেই মেলে, তাই সিগন্যাল চূড়ায় আসে, তারপর দাম কমে। এই হিসাব
+    breakout-এর আগের চিহ্ন (সীমার কাছে দাম, squeeze, ভলিউম বাড়া,
+    RSI দ্রুত ওঠা, ছোট timeframe ঘোরা) দিয়ে আগেভাগে 'প্রস্তুত
+    থাকো' বলে, আর দাম অনেক বেড়ে গেলে (RSI চরম, EMA থেকে অনেক
+    দূরে) 'দেরি হয়ে গেছে, এখন ঢুকো না' বলে। আগাম ইঙ্গিত
+    নিশ্চিত নয় — লেখায় সেটা স্পষ্ট থাকে।
+    """
+    buy = direction == "BUY"
+    target = 1 if buy else -1
+    price = primary.get("close", 0.0)
+    atr = primary.get("atr_pct") or 0.0
+    rsi_v = primary.get("rsi", 50.0)
+    signs: list[str] = []
+    early_score = 0
+
+    dist_level = (primary.get("dist_resistance_pct", 99.0) if buy
+                  else primary.get("dist_support_pct", 99.0))
+    near_limit = max(0.25, 0.6 * atr)
+    if 0 <= dist_level <= near_limit and not primary.get("breakout"):
+        early_score += 25
+        signs.append(
+            f"দাম {'রেজিস্ট্যান্সের' if buy else 'সাপোর্টের'} কাছে "
+            f"({dist_level:.2f}% দূরে) — ভাঙলেই {'ওপরে' if buy else 'নিচে'} যেতে পারে")
+    if primary.get("squeeze_ratio", 1.0) <= 0.75:
+        early_score += 20
+        signs.append("দাম চেপে এসেছে (squeeze) — বড় নড়াচড়া আসতে পারে")
+    vol_trend = primary.get("volume_trend", 0.0)
+    if vol_trend >= 1.3 or primary.get("volume_ratio", 0) >= 1.4:
+        early_score += 20
+        signs.append(f"ভলিউম বাড়ছে ({max(vol_trend, primary.get('volume_ratio', 0)):.1f}x)")
+    rsi_slope = primary.get("rsi_slope_3", 0.0)
+    if buy and rsi_slope >= 4 and 48 <= rsi_v <= 68:
+        early_score += 15
+        signs.append(f"RSI দ্রুত উঠছে ({rsi_v:.0f}, +{rsi_slope:.0f})")
+    elif not buy and rsi_slope <= -4 and 32 <= rsi_v <= 52:
+        early_score += 15
+        signs.append(f"RSI দ্রুত নামছে ({rsi_v:.0f}, {rsi_slope:.0f})")
+    small_tf = [tf for tf in ("3m", "5m") if tf in feats]
+    if any(feats[tf].get("momentum") == target or feats[tf].get("trend") == target
+           for tf in small_tf):
+        early_score += 15
+        signs.append(f"ছোট timeframe ({'/'.join(small_tf)}) আগেই {direction} দিকে ঘুরেছে")
+    if buy and primary.get("higher_low") and primary.get("ema9_slope_pct", 0) > 0:
+        early_score += 5
+        signs.append("নিচের সীমা উঠছে (higher low)")
+    elif not buy and primary.get("lower_high") and primary.get("ema9_slope_pct", 0) < 0:
+        early_score += 5
+        signs.append("ওপরের সীমা নামছে (lower high)")
+
+    # ---- দেরি যাচাই: দাম ইতিমধ্যে অনেক গেছে কিনা ----
+    ext_atr = primary.get("extension_atr", 0.0) * target
+    ret4_atr = (primary.get("return_4_pct", 0.0) * target / atr) if atr else 0.0
+    ret12_atr = (primary.get("return_12_pct", 0.0) * target / atr) if atr else 0.0
+    rsi_extreme = rsi_v if buy else 100 - rsi_v
+    wick_against = (primary.get("upper_wick_ratio", 0) if buy
+                    else primary.get("lower_wick_ratio", 0))
+    divergence_against = primary.get("divergence", 0) == -target
+    late_level = 0
+    if ((rsi_extreme >= 75 and ext_atr >= 2.2)
+            or (ret12_atr >= 4 and rsi_extreme >= 70)
+            or (rsi_extreme >= 72 and divergence_against and wick_against >= 0.4)
+            or ext_atr >= 3.2):
+        late_level = 2
+    elif (rsi_extreme >= 70 or ext_atr >= 2.0 or ret4_atr >= 2.2
+          or (rsi_extreme >= 67 and ret12_atr >= 3)):
+        late_level = 1
+
+    resistance = primary.get("resistance", price)
+    support = primary.get("support", price)
+    trigger = resistance * 1.001 if buy else support * 0.999
+    if buy:
+        pullback = resistance if price > resistance else primary.get("ema9", price)
+        if pullback >= price:
+            pullback = price * (1 - 0.5 * atr / 100) if atr else price
+    else:
+        pullback = support if price < support else primary.get("ema9", price)
+        if pullback <= price:
+            pullback = price * (1 + 0.5 * atr / 100) if atr else price
+
+    if late_level == 2:
+        level, label = "LATE", "⛔ দেরি হয়ে গেছে — এখন ঢুকো না"
+        advice = (f"দাম অনেক {'বেড়ে' if buy else 'কমে'} গেছে (RSI {rsi_v:.0f}) — "
+                  f"এখন {direction} নিলে উল্টো যাওয়ার ঝুঁকি বেশি। "
+                  f"দাম {pullback:.6g}-এর কাছে ফিরলে (pullback) তখন ভাবো।")
+    elif late_level == 1:
+        level, label = "LATE_WARN", "⚠️ দেরি হচ্ছে — সাবধানে"
+        advice = (f"সিগন্যাল এসেছে কিন্তু দাম আগেই অনেক {'উঠেছে' if buy else 'নেমেছে'} "
+                  f"(RSI {rsi_v:.0f})। ছোট সাইজে বা pullback-এ "
+                  f"({pullback:.6g}-এর কাছে) ঢোকা নিরাপদ, TP কাছেই রাখো।")
+    elif 50 <= score < 60 and len(signs) >= 2 and early_score >= 40:
+        level, label = "PREPARE", f"👀 প্রস্তুত থাকো — {direction} আসতে পারে"
+        advice = (f"আগাম ইঙ্গিত, নিশ্চিত নয়। Score {score} — সিগন্যালের কাছাকাছি। "
+                  f"দাম {trigger:.6g} {'পার হলে' if buy else 'নিচে গেলে'} নজর রাখো, "
+                  f"এখনই ঢুকো না।")
+    elif score < 50 and len(signs) >= 3 and early_score >= 55:
+        level, label = "EARLY", f"👀 আগাম ইঙ্গিত — {direction} দিকে তৈরি হচ্ছে"
+        advice = ("আগাম ইঙ্গিত, নিশ্চিত নয়। এখন ঢুকো না — "
+                  f"দাম {trigger:.6g} {'পার হলে' if buy else 'নিচে গেলে'} আর "
+                  "Score ৬০ পার হলে তখন সিগন্যাল।")
+    else:
+        level, label, advice = "NONE", "", ""
+    return {
+        "level": level,
+        "label_bn": label,
+        "advice_bn": advice,
+        "early_score": early_score,
+        "signs_bn": signs,
+        "late_level": late_level,
+        "extension_atr": round(ext_atr, 2),
+        "dist_level_pct": round(dist_level, 3),
+        "trigger_price": trigger,
+        "pullback_price": pullback,
+        "note_bn": "আগাম ইঙ্গিত, নিশ্চিত নয় — বন্ধ candle-এর হিসাব",
+    }
+
+
 async def analyze_symbol(
     api: BinancePublic,
     symbol: str,
@@ -1444,6 +1565,15 @@ async def analyze_symbol(
             aligned = sum(1 for d, _ in directional.values() if d == target)
             if diag.get("risk_ok"):
                 aligned += 1
+
+            # আগাম ইঙ্গিতের জন্য ছোট timeframe (3m) শুধু কাছাকাছি
+            # score হলেই টানা হয় — ১০০ কয়েনের সবার জন্য নয় (scan ধীর হবে)
+            if score >= 40 and "3m" not in feats:
+                try:
+                    feats["3m"] = candle_features(await api.klines(symbol, "3m"))
+                except Exception:
+                    pass
+            early = _early_warning(primary, feats, direction, score)
 
             # ভারী অতিরিক্ত ডেটা (funding ইতিহাস + positioning) শুধু
             # সিগন্যালের কাছাকাছি score হলেই টানা হয় — ১০০ কয়েনের
@@ -1560,6 +1690,17 @@ async def analyze_symbol(
                     f"🧲 কাছেই liquidation জোন ({nearest_liq.get('side')} "
                     f"{nearest_liq.get('leverage')}x, {nearest_liq.get('dist_pct', 0):+.1f}%, অনুমান)")
 
+            # সব score কাটছাঁটের পর আগাম/দেরি স্তর আবার হিসাব
+            early = _early_warning(primary, feats, direction, score)
+            # দেরি: চূড়ায় সিগন্যাল এলে score কমে / গুরুতর হলে বন্ধ —
+            # দাম বেড়ে যাওয়ার পর সিগন্যাল, তারপর উল্টো যাওয়ার সমস্যা ঠেকাতে
+            if early["late_level"] == 2:
+                score = max(0, score - 10)
+                blocked = True
+                warnings.insert(0, "⛔ দেরি হয়ে গেছে — এখন ঢুকো না, pullback-এর অপেক্ষা করো")
+            elif early["late_level"] == 1 and score >= 60:
+                score = max(0, score - 5)
+                warnings.insert(0, "⚠️ দেরি হচ্ছে — দাম আগেই অনেক গেছে, pullback-এ ঢোকা নিরাপদ")
             if direction == "BUY" and primary.get("rsi", 0) >= 70:
                 warnings.append(f"⚠️ RSI {primary['rsi']:.0f} — দাম অনেক উঠেছে, হঠাৎ নামতে পারে")
             if direction == "SELL" and primary.get("rsi", 100) <= 30:
@@ -1600,11 +1741,22 @@ async def analyze_symbol(
                 smart_alerts.append("🔔 দাম নিচে, RSI ওপরে — ওপরে ঘুরতে পারে")
             if primary.get("divergence", 0) == -1:
                 smart_alerts.append("🔔 দাম ওপরে, RSI নিচে — দুর্বল হতে পারে")
+            if early["level"] in ("PREPARE", "EARLY"):
+                smart_alerts.append(
+                    f"👀 প্রস্তুত থাকো: {symbol} {direction} আসতে পারে "
+                    f"(Score {score}, আগাম ইঙ্গিত — নিশ্চিত নয়)")
+            if early["level"] == "LATE":
+                smart_alerts.append(f"⛔ {symbol} দেরি হয়ে গেছে — এখন {direction} নয়")
             price = primary["close"]
             # v4.11.0 ATR-ভিত্তিক SL/TP: SL = 1.2 x ATR% (সীমা 0.5-3%), TP = 1.5R
             atr_now = primary.get("atr_pct") or 0.0
             sl_pct = min(3.0, max(0.5, 1.2 * atr_now)) if atr_now > 0 else CONFIG.paper_sl_pct
-            tp_pct = sl_pct * 1.5
+            # দেরি হলে TP কাছেই (1R) — চূড়া থেকে দূরের TP বাস্তবসম্মত নয়;
+            # সামনে রেজিস্ট্যান্স/সাপোর্ট থাকলে TP তার আগেই (প্রথম বাধা)
+            tp_pct = sl_pct * (1.0 if early["late_level"] >= 1 else 1.5)
+            _level_dist = early.get("dist_level_pct", 99.0)
+            if 0.4 * sl_pct < _level_dist < tp_pct:
+                tp_pct = _level_dist
             if direction == "BUY":
                 sl_price = price * (1 - sl_pct / 100)
                 tp_price = price * (1 + tp_pct / 100)
@@ -1637,7 +1789,8 @@ async def analyze_symbol(
                 key=lambda kv: -kv[1])
             why_bn = ([_why_text(k) for k, _ in _matched[:3]]
                       if _matched else [f"কোনো হিসাবই {direction} দিকে মেলেনি"])
-            risk_bn = (warnings[0] if warnings else
+            risk_bn = (early["advice_bn"] if early["level"] in ("LATE", "LATE_WARN")
+                       else warnings[0] if warnings else
                        "এখন ঢুকো না — শর্ত পুরো মেলেনি।" if signal == "WAIT"
                        else "SL মেনে চলো — লাভের গ্যারান্টি নেই।")
             components_bn = []
@@ -1737,6 +1890,10 @@ async def analyze_symbol(
                 "suggested_position_usdt": round(pos_usdt, 2),
                 "suggested_qty": (pos_usdt / price) if price else 0.0,
                 "position_size_note": f"Paper {CONFIG.paper_starting_balance:.0f} USDT, ঝুঁকি {CONFIG.paper_risk_pct}% — আসল order নয়",
+                "early_warning": early,
+                "early_level": early["level"],
+                "early_label_bn": early["label_bn"],
+                "entry_advice_bn": early["advice_bn"],
                 "news": news,
                 "news_warning": news.get("note_bn", ""),
                 "positioning": positioning,

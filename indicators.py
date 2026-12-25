@@ -202,6 +202,31 @@ def candle_features(rows: list[list[Any]], now_ms: int | None = None) -> dict[st
         retest = 1.0
     elif any(c < lvl_low for c in closes[-11:-1]) and lvl_low * 0.997 <= closes[-1] <= lvl_low:
         retest = -1.0
+    # ---- আগাম সতর্কতার ফিচার (সবই বন্ধ candle থেকে, repaint নয়) ----
+    # রেজিস্ট্যান্স/সাপোর্ট: শেষ candle বাদে আগের ২০টার সীমা — দাম সীমার
+    # কাছে এলে breakout-এর আগেই বোঝা যায়, ভাঙার পর নয়।
+    resistance = max(highs[-21:-1]); support = min(lows[-21:-1])
+    dist_resistance_pct = (resistance - closes[-1]) / closes[-1] * 100 if closes[-1] else 0.0
+    dist_support_pct = (closes[-1] - support) / closes[-1] * 100 if closes[-1] else 0.0
+    # Squeeze: শেষ ৫ candle-এর range আগের তুলনায় চেপে এসেছে কিনা
+    ranges = [(h - l) / c * 100 if c else 0.0 for h, l, c in zip(highs, lows, closes)]
+    range_recent = sum(ranges[-5:]) / 5
+    range_prior = sum(ranges[-25:-5]) / 20 if len(ranges) >= 25 else range_recent
+    squeeze_ratio = range_recent / range_prior if range_prior else 1.0
+    # ভলিউম বাড়ছে কিনা: শেষ ৩ candle বনাম তার আগের ২০
+    vol_recent = sum(vols[-3:]) / 3
+    vol_prior = sum(vols[-23:-3]) / 20 if len(vols) >= 23 else avg_vol
+    volume_trend = vol_recent / vol_prior if vol_prior else 0.0
+    # RSI কত দ্রুত বাড়ছে/কমছে (৩ candle আগে থেকে)
+    rsi_3ago = rsi(closes[:-3]) if len(closes) > 20 else rsi_v
+    rsi_slope_3 = rsi_v - rsi_3ago
+    # EMA9-এর ঢাল ও higher-low / lower-high (ঘুরে দাঁড়ানোর আগাম চিহ্ন)
+    ema9_prev = ema(closes[:-3], 9) if len(closes) > 12 else ema9
+    ema9_slope_pct = (ema9 / ema9_prev - 1) * 100 if ema9_prev else 0.0
+    higher_low = 1.0 if min(lows[-3:]) > min(lows[-8:-3]) else 0.0
+    lower_high = 1.0 if max(highs[-3:]) < max(highs[-8:-3]) else 0.0
+    # দাম EMA21 থেকে কত ATR দূরে — বেশি দূরে মানেই চূড়ায়/দেরি
+    extension_atr = ((closes[-1] - ema21) / closes[-1] * 100 / atr) if atr else 0.0
     body = abs(closes[-1] - opens[-1])
     rng = max(highs[-1] - lows[-1], 1e-12)
     return {
@@ -240,6 +265,17 @@ def candle_features(rows: list[list[Any]], now_ms: int | None = None) -> dict[st
         "retest": retest,
         "trend": trend,
         "momentum": momentum,
+        "resistance": resistance,
+        "support": support,
+        "dist_resistance_pct": dist_resistance_pct,
+        "dist_support_pct": dist_support_pct,
+        "squeeze_ratio": squeeze_ratio,
+        "volume_trend": volume_trend,
+        "rsi_slope_3": rsi_slope_3,
+        "ema9_slope_pct": ema9_slope_pct,
+        "higher_low": higher_low,
+        "lower_high": lower_high,
+        "extension_atr": extension_atr,
         "opens": opens,
         "highs": highs,
         "lows": lows,
