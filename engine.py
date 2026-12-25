@@ -23,11 +23,11 @@ SPOT_BASE = "https://data-api.binance.vision"
 BITGET_BASE = "https://api.bitget.com"
 OKX_BASE = "https://www.okx.com"
 
-ENGINE_VERSION = "4.13.0"
+ENGINE_VERSION = "4.14.0"
 
 FUTURES_SOURCE_LABELS = {
-    "bitget": "futures-bitget (Binance Futures আটকানো, দাম প্রায় একই)",
-    "okx": "futures-okx (Binance Futures আটকানো, দাম প্রায় একই)",
+    "bitget": "Bitget ডেটা (দাম প্রায় একই)",
+    "okx": "OKX ডেটা (দাম প্রায় একই)",
 }
 
 
@@ -1007,7 +1007,7 @@ async def positioning_panel(api: "BinancePublic", symbol: str, interval: str) ->
         "global_long_short": None, "top_account_long_short": None,
         "top_position_long_short": None, "taker_buy_sell_stats": None,
         "basis_pct": None,
-        "note": "Binance positioning ডেটা সার্ভার থেকে আসেনি/আটকানো — ফোনে সরাসরি Binance Futures চললে কার্ডে আসল মান আসবে, সাজানো মান নয়",
+        "note": "ডেটা সার্ভারে আটকানো — আসেনি",
     }
     # Binance এই সার্ভার থেকে দেশ-ব্লক (451) জানা থাকলে প্রতিটা কয়েনে
     # ৫টা করে ব্যর্থ call করে scan ধীর করার মানে নেই — সরাসরি সৎ নোট।
@@ -1064,7 +1064,7 @@ async def _positioning_fetch(api: "BinancePublic", symbol: str,
             "top_position_long_short": last_ratio(tp, "longShortRatio"),
             "taker_buy_sell_stats": last_ratio(tk, "buySellRatio"),
             "basis_pct": basis_pct,
-            "note": "Binance ফ্রি statistics (শেষ ~৩০ দিনের ডেটা, key লাগে না)",
+            "note": "Binance ফ্রি ডেটা",
         }
         if all(out[k] is None for k in out if k != "note"):
             _binance_stats_blocked_until = now + 3600
@@ -1121,7 +1121,7 @@ def liquidation_zones_model(price: float, open_interest_qty: float) -> dict:
     nearest = min(zones, key=lambda z: abs(z["dist_pct"])) if zones else None
     return {
         "zones": zones, "nearest": nearest, "oi_usdt_est": oi_usdt,
-        "note": "আনুমানিক মডেল (OI + 10x/25x/50x leverage অনুমান) — আসল liquidation অর্ডারের তালিকা নয়, দাম ওই জোনে টান খেতে পারে মাত্র",
+        "note": "অনুমান — আসল অর্ডারের তালিকা নয়",
     }
 
 
@@ -1285,7 +1285,7 @@ async def analyze_symbol(
                     "global_long_short": None, "top_account_long_short": None,
                     "top_position_long_short": None,
                     "taker_buy_sell_stats": None, "basis_pct": None,
-                    "note": "Score কম (সিগন্যালের কাছাকাছি নয়) বলে positioning/funding-ইতিহাস টানা হয়নি — কার্ড খুললে পুরো হিসাব আসবে",
+                    "note": "Score কম বলে এই ডেটা টানা হয়নি",
                 }
 
             # ---- v4.11.0 ফিল্টার ও সতর্কতা ----
@@ -1294,28 +1294,28 @@ async def analyze_symbol(
             # ভলিউম + লিকুইডিটি: spread বেশি বা volume শুকিয়ে গেলে সিগন্যাল নয়
             if diag.get("spread_pct", 0) > 0.15:
                 blocked = True
-                warnings.append(f"⚠️ Spread বেশি ({diag['spread_pct']:.2f}%) — লিকুইডিটি কম, সিগন্যাল বন্ধ")
+                warnings.append(f"⚠️ কেনা-বেচার ফারাক বেশি ({diag['spread_pct']:.2f}%) — সিগন্যাল বন্ধ")
             if primary["volume_ratio"] < 0.4:
                 blocked = True
-                warnings.append(f"⚠️ Volume শুকিয়ে গেছে ({primary['volume_ratio']:.2f}x) — সিগন্যাল বন্ধ")
+                warnings.append(f"⚠️ ভলিউম খুব কম ({primary['volume_ratio']:.2f}x) — সিগন্যাল বন্ধ")
             # ফান্ডিং + OI একসঙ্গে: দাম ও OI বিপরীত দিকে গেলে টেকসই নয়
             ret4 = primary.get("return_4_pct", 0)
             if direction == "BUY" and ret4 > 0.3 and diag["oi_change"] < -0.5:
                 score = max(0, score - 5)
-                warnings.append("⚠️ দাম বাড়ছে কিন্তু Open Interest কমছে — শর্ট কভারিং হতে পারে, টেকসই নয় (score -5)")
+                warnings.append("⚠️ দাম উঠলেও Open Interest কমছে — ওঠা টেকসই নাও হতে পারে")
             if direction == "SELL" and ret4 < -0.3 and diag["oi_change"] < -0.5:
                 score = max(0, score - 5)
-                warnings.append("⚠️ দাম কমছে কিন্তু Open Interest-ও কমছে — লং বন্ধের চাপ হতে পারে, টেকসই নয় (score -5)")
+                warnings.append("⚠️ দাম ও Open Interest দুটোই কমছে — নামা টেকসই নাও হতে পারে")
             if abs(diag["funding"]) > CONFIG.funding_extreme and diag["oi_change"] > 0.5:
-                warnings.append("⚠️ Funding চরম ও OI বাড়ছে — ভিড় বেশি, হঠাৎ উল্টো ঝাঁকুনির ঝুঁকি")
+                warnings.append("⚠️ একদিকে ভিড় বেশি — হঠাৎ উল্টো ঝাঁকুনি হতে পারে")
             # BTC ট্রেন্ড ফিল্টার: বাজারের বিরুদ্ধে altcoin সিগন্যাল বন্ধ
             btc_dir, btc_detail = btc_pair
             if btc_dir == -1 and direction == "BUY":
                 blocked = True
-                warnings.append("⛔ BTC 1h/4h ডাউনট্রেন্ডে — altcoin BUY বন্ধ (বাজারের বিরুদ্ধে সিগন্যাল)")
+                warnings.append("⛔ BTC নিচের দিকে — এই কয়েনে BUY বন্ধ")
             if btc_dir == 1 and direction == "SELL":
                 blocked = True
-                warnings.append("⛔ BTC 1h/4h আপট্রেন্ডে — altcoin SELL বন্ধ (বাজারের বিরুদ্ধে সিগন্যাল)")
+                warnings.append("⛔ BTC ওপরের দিকে — এই কয়েনে SELL বন্ধ")
 
             # Regime: ADX + EMA21 ঢাল
             slope = primary.get("ema21_slope_pct", 0)
@@ -1329,15 +1329,15 @@ async def analyze_symbol(
                 (direction == "BUY" and primary["breakout"] > 0)
                 or (direction == "SELL" and primary["breakout"] < 0)):
                 score = max(0, score - 5)
-                warnings.append("⚠️ সাইডওয়ে বাজারে breakout প্রায়ই ভুয়া হয় — সিগন্যাল দুর্বল ধরা হলো (score -5)")
+                warnings.append("⚠️ পাশাপাশি বাজারে সীমা ভাঙা প্রায়ই ভুয়া হয়")
             # Funding percentile (ইতিহাস আগেই সমান্তরালে আনা হয়েছে)
             funding_pctile = _percentile_of(funding_hist, diag["funding"])
             if funding_pctile is not None and funding_pctile >= 90:
-                warnings.append(f"⚠️ Funding ইতিহাসের {funding_pctile:.0f} percentile-এ — BUY ভিড় চরম, হঠাৎ উল্টো ঝাঁকুনির ঝুঁকি")
+                warnings.append("⚠️ BUY ভিড় চরম — হঠাৎ নিচে ঝাঁকুনি হতে পারে")
                 if direction == "BUY":
                     score = max(0, score - 3)
             if funding_pctile is not None and funding_pctile <= 10:
-                warnings.append(f"⚠️ Funding ইতিহাসের {funding_pctile:.0f} percentile-এ — SELL ভিড় চরম, হঠাৎ ওপরে ঝাঁকুনির ঝুঁকি")
+                warnings.append("⚠️ SELL ভিড় চরম — হঠাৎ ওপরে ঝাঁকুনি হতে পারে")
                 if direction == "SELL":
                     score = max(0, score - 3)
             # আপেক্ষিক শক্তি BTC-র তুলনায় (12 candle)
@@ -1347,46 +1347,49 @@ async def analyze_symbol(
                 rs_vs_btc = (primary.get("return_12_pct", 0) - btc_ret) if btc_ret is not None else None
             if rs_vs_btc is not None and direction == "BUY" and rs_vs_btc < -2.0:
                 score = max(0, score - 3)
-                warnings.append(f"⚠️ BTC-র তুলনায় দুর্বল (RS {rs_vs_btc:+.1f}%) — BUY সিগন্যাল দুর্বল (score -3)")
+                warnings.append(f"⚠️ BTC-র তুলনায় দুর্বল ({rs_vs_btc:+.1f}%)")
             if rs_vs_btc is not None and direction == "SELL" and rs_vs_btc > 2.0:
                 score = max(0, score - 3)
-                warnings.append(f"⚠️ BTC-র তুলনায় শক্তিশালী (RS {rs_vs_btc:+.1f}%) — SELL সিগন্যাল দুর্বল (score -3)")
+                warnings.append(f"⚠️ BTC-র তুলনায় শক্তিশালী ({rs_vs_btc:+.1f}%)")
 
             # ---- প্ল্যাটফর্ম গবেষণা ফিচার (ফ্রি ডেটা, আগেই সমান্তরালে আনা) ----
             gls = positioning.get("global_long_short")
             tls = positioning.get("top_position_long_short") or positioning.get("top_account_long_short")
             if gls is not None and gls >= 2.5:
-                warnings.append(f"⚠️ Long/Short ratio {gls:.2f} — BUY ভিড় অনেক বেশি, হঠাৎ উল্টো ঝাঁকুনির ঝুঁকি")
+                warnings.append(f"⚠️ BUY ভিড় অনেক বেশি (Long/Short {gls:.2f})")
                 if direction == "BUY":
                     score = max(0, score - 3)
             if gls is not None and gls <= 0.4:
-                warnings.append(f"⚠️ Long/Short ratio {gls:.2f} — SELL ভিড় অনেক বেশি, হঠাৎ ওপরে ঝাঁকুনির ঝুঁকি")
+                warnings.append(f"⚠️ SELL ভিড় অনেক বেশি (Long/Short {gls:.2f})")
                 if direction == "SELL":
                     score = max(0, score - 3)
             if gls is not None and tls is not None and abs(tls - gls) >= 0.8:
                 warnings.append(
-                    f"🐋 বড় ট্রেডার (top) ratio {tls:.2f} বনাম সবার {gls:.2f} — "
-                    + ("বড়রা তুলনায় বেশি BUY দিকে" if tls > gls else "বড়রা তুলনায় বেশি SELL দিকে"))
+                    "🐋 বড়রা তুলনায় বেশি BUY দিকে" if tls > gls
+                    else "🐋 বড়রা তুলনায় বেশি SELL দিকে")
             cvd_pct = primary.get("cvd_20_pct", 0.0)
             cvd_real = bool(primary.get("taker_data_real"))
             if cvd_real and direction == "BUY" and primary.get("return_12_pct", 0) > 0.5 and cvd_pct < -2:
                 score = max(0, score - 3)
-                warnings.append("⚠️ দাম বাড়লেও CVD (taker delta) নিচে — কেনার আসল চাপ নেই, সিগন্যাল দুর্বল (score -3)")
+                warnings.append("⚠️ দাম উঠলেও কেনার চাপ কম (CVD নিচে)")
             if cvd_real and direction == "SELL" and primary.get("return_12_pct", 0) < -0.5 and cvd_pct > 2:
                 score = max(0, score - 3)
-                warnings.append("⚠️ দাম কমলেও CVD (taker delta) ওপরে — বেচার আসল চাপ নেই, সিগন্যাল দুর্বল (score -3)")
+                warnings.append("⚠️ দাম নামলেও বেচার চাপ কম (CVD ওপরে)")
             if fg is not None and fg["value"] <= 20 and direction == "SELL":
-                warnings.append(f"😱 Fear & Greed {fg['value']} ({fg['label']}) — চরম ভয়ে SELL-এ হঠাৎ উল্টো লাফের ঝুঁকি")
+                warnings.append(f"😱 বাজারে চরম ভয় ({fg['value']}) — SELL-এ হঠাৎ ওপরে লাফ হতে পারে")
             if fg is not None and fg["value"] >= 80 and direction == "BUY":
-                warnings.append(f"🤑 Fear & Greed {fg['value']} ({fg['label']}) — চরম লোভে BUY-তে হঠাৎ পড়ার ঝুঁকি")
+                warnings.append(f"🤑 বাজারে চরম লোভ ({fg['value']}) — BUY-তে হঠাৎ পড়তে পারে")
             liq = liquidation_zones_model(primary["close"], diag.get("open_interest", 0.0))
             nearest_liq = liq.get("nearest") or {}
             if nearest_liq and abs(nearest_liq.get("dist_pct", 99)) <= 2.0:
                 warnings.append(
-                    f"🧲 কাছেই আনুমানিক liquidation জোন ({nearest_liq.get('side')} "
-                    f"{nearest_liq.get('leverage')}x, {nearest_liq.get('dist_pct', 0):+.1f}%) — "
-                    "মডেলের অনুমান, আসল অর্ডার নয়")
+                    f"🧲 কাছেই liquidation জোন ({nearest_liq.get('side')} "
+                    f"{nearest_liq.get('leverage')}x, {nearest_liq.get('dist_pct', 0):+.1f}%, অনুমান)")
 
+            if direction == "BUY" and primary.get("rsi", 0) >= 70:
+                warnings.append(f"⚠️ RSI {primary['rsi']:.0f} — দাম অনেক উঠেছে, হঠাৎ নামতে পারে")
+            if direction == "SELL" and primary.get("rsi", 100) <= 30:
+                warnings.append(f"⚠️ RSI {primary['rsi']:.0f} — দাম অনেক নেমেছে, হঠাৎ উঠতে পারে")
             mtf_dir = components["multi_timeframe"][0]
             # MTF একই দিকে হলে সবচেয়ে ভালো; বিপরীত দিকে হলে সিগন্যাল নয়।
             # মাঝামাঝি (0) হলে score/aligned দিয়েই সিদ্ধান্ত।
@@ -1406,23 +1409,23 @@ async def analyze_symbol(
             else:
                 strength, strength_label = "NONE", ""
             reason = (
-                f"{strength_label}: score {score}, aligned {aligned}/10"
+                f"{strength_label} • Score {score} • মিলেছে {aligned}/10"
                 if signal != "WAIT"
-                else f"শর্ত মেলেনি: score {score}/{CONFIG.min_score}, aligned {aligned}/{CONFIG.min_aligned}"
-                + (", MTF বিপরীতে" if not mtf_ok else "")
-                + (", ফিল্টারে আটকেছে" if blocked else "")
+                else f"শর্ত মেলেনি • Score {score}/{CONFIG.min_score} • মিলেছে {aligned}/10"
+                + (" • বড় টাইমফ্রেম উল্টো দিকে" if not mtf_ok else "")
+                + (" • ফিল্টারে আটকেছে" if blocked else "")
             )
             smart_alerts: list[str] = []
             if signal != "WAIT" and score >= 80:
-                smart_alerts.append(f"🔔 Score ৮০+ শক্ত সিগন্যাল: {symbol} {signal} (Score {score})")
+                smart_alerts.append(f"🔔 খুব শক্ত সিগন্যাল (Score {score})")
             if primary.get("retest", 0) == 1:
-                smart_alerts.append(f"🔔 Breakout retest (ওপরে): {symbol} ভাঙা level ধরে আছে — BUY সেটআপ দেখো")
+                smart_alerts.append("🔔 ভাঙা সীমা ধরে আছে — BUY নজরে রাখো")
             if primary.get("retest", 0) == -1:
-                smart_alerts.append(f"🔔 Breakout retest (নিচে): {symbol} ভাঙা level-এর নিচে আটকে — SELL সেটআপ দেখো")
+                smart_alerts.append("🔔 ভাঙা সীমার নিচে আটকে — SELL নজরে রাখো")
             if primary.get("divergence", 0) == 1:
-                smart_alerts.append(f"🔔 RSI bullish ডাইভারজেন্স: {symbol} দাম নিচে কিন্তু RSI ওপরে — উল্টো ঘোরার ইঙ্গিত হতে পারে")
+                smart_alerts.append("🔔 দাম নিচে, RSI ওপরে — ওপরে ঘুরতে পারে")
             if primary.get("divergence", 0) == -1:
-                smart_alerts.append(f"🔔 RSI bearish ডাইভারজেন্স: {symbol} দাম ওপরে কিন্তু RSI নিচে — দুর্বল হওয়ার ইঙ্গিত হতে পারে")
+                smart_alerts.append("🔔 দাম ওপরে, RSI নিচে — দুর্বল হতে পারে")
             price = primary["close"]
             # v4.11.0 ATR-ভিত্তিক SL/TP: SL = 1.2 x ATR% (সীমা 0.5-3%), TP = 1.5R
             atr_now = primary.get("atr_pct") or 0.0
@@ -1435,6 +1438,49 @@ async def analyze_symbol(
                 sl_price = price * (1 + sl_pct / 100)
                 tp_price = price * (1 - tp_pct / 100)
 
+            # কার্ডের সহজ লেখা: কেন (৩ লাইন), ঝুঁকি, উপাদান বাংলায়
+            _names = {"trend": "ট্রেন্ড", "momentum": "গতি",
+                      "volume_delta": "ভলিউমের চাপ", "order_book": "অর্ডার বই",
+                      "open_interest": "Open Interest", "funding": "Funding",
+                      "multi_timeframe": "বড় টাইমফ্রেম", "breakout": "সীমা ভাঙা",
+                      "adx": "ট্রেন্ডের জোর", "risk_filter": "ঝুঁকি"}
+            def _why_text(key):
+                up = target > 0
+                return {
+                    "trend": "ট্রেন্ড ওপরে" if up else "ট্রেন্ড নিচে",
+                    "momentum": f"গতি {direction} দিকে (RSI {primary.get('rsi', 0):.0f})",
+                    "volume_delta": "ভলিউমে কেনার চাপ" if up else "ভলিউমে বেচার চাপ",
+                    "order_book": "অর্ডার বইয়ে কেনার চাপ বেশি" if up else "অর্ডার বইয়ে বেচার চাপ বেশি",
+                    "multi_timeframe": f"বড় টাইমফ্রেমও {direction} দিকে",
+                    "open_interest": f"Open Interest {direction} দিকেই বাড়ছে",
+                    "funding": "SELL ভিড় বেশি — উল্টো ওঠার ঝোঁক" if up else "BUY ভিড় বেশি — উল্টো নামার ঝোঁক",
+                    "breakout": "ওপরের সীমা ভেঙেছে" if up else "নিচের সীমা ভেঙেছে",
+                    "adx": f"ট্রেন্ডের জোর আছে (ADX {primary.get('adx', 0):.0f})",
+                }.get(key, key)
+            _matched = sorted(
+                ((k, w) for k, (d, w) in components.items()
+                 if k != "risk_filter" and d == target),
+                key=lambda kv: -kv[1])
+            why_bn = ([_why_text(k) for k, _ in _matched[:3]]
+                      if _matched else [f"কোনো হিসাবই {direction} দিকে মেলেনি"])
+            risk_bn = (warnings[0] if warnings else
+                       "এখন ঢুকো না — শর্ত পুরো মেলেনি।" if signal == "WAIT"
+                       else "SL মেনে চলো — লাভের গ্যারান্টি নেই।")
+            components_bn = []
+            for k, (d, w) in components.items():
+                name = _names.get(k, k)
+                if k == "risk_filter":
+                    components_bn.append(
+                        "✅ ঝুঁকি স্বাভাবিক (+%d)" % w if diag.get("risk_ok")
+                        else "❌ ঝুঁকি স্বাভাবিক নয় (0)")
+                elif d == 0:
+                    components_bn.append(f"➖ {name}: নিরপেক্ষ (0)")
+                elif d == target:
+                    components_bn.append(
+                        f"✅ {name} {'ওপরে' if d > 0 else 'নিচে'} (+{w})")
+                else:
+                    components_bn.append(
+                        f"❌ {name} {'ওপরে' if d > 0 else 'নিচে'} (উল্টো দিকে)")
             # পজিশন সাইজ: paper ব্যালেন্স ধরে ঝুঁকি % অনুযায়ী (আসল order নয়)
             risk_usdt = CONFIG.paper_starting_balance * CONFIG.paper_risk_pct / 100
             pos_usdt = min(CONFIG.paper_starting_balance, risk_usdt / (sl_pct / 100)) if sl_pct > 0 else 0.0
@@ -1462,6 +1508,9 @@ async def analyze_symbol(
                 "component_scores": {
                     k: {"dir": d, "weight": w} for k, (d, w) in components.items()
                 },
+                "components_bn": components_bn,
+                "why_bn": why_bn,
+                "risk_bn": risk_bn,
                 "reason": reason,
                 "strength": strength,
                 "strength_label_bn": strength_label,
@@ -1506,23 +1555,23 @@ async def analyze_symbol(
                 "funding_percentile": (round(funding_pctile, 1) if funding_pctile is not None else None),
                 "rs_vs_btc_pct": (round(rs_vs_btc, 2) if rs_vs_btc is not None else None),
                 "smart_alerts_bn": smart_alerts,
-                "cooldown_note": "একই কয়েনে একই দিকে ৪ ঘণ্টা cooldown — অ্যাপের journal-এ বারবার entry/অ্যালার্ট নয়",
+                "cooldown_note": "একই সিগন্যালে ৪ ঘণ্টা বারবার অ্যালার্ট নয়",
                 "btc_trend": btc_detail,
                 "btc_trend_dir": btc_dir,
                 "spread_pct": round(diag.get("spread_pct", 0), 3),
                 "mtf_detail": {tf: feats[tf]["trend"] for tf in INTERVALS if tf in feats},
                 "suggested_position_usdt": round(pos_usdt, 2),
                 "suggested_qty": (pos_usdt / price) if price else 0.0,
-                "position_size_note": f"Paper ব্যালেন্স {CONFIG.paper_starting_balance:.0f} USDT, ঝুঁকি {CONFIG.paper_risk_pct}% ধরে হিসাব — আসল order নয়",
-                "news_warning": "খবর/token unlock-এর ফ্রি ডেটা নেই — বড় খবরের আগে নিজে যাচাই করুন",
+                "position_size_note": f"Paper {CONFIG.paper_starting_balance:.0f} USDT, ঝুঁকি {CONFIG.paper_risk_pct}% — আসল order নয়",
+                "news_warning": "খবরের ডেটা ফ্রি নেই — বড় খবরে নিজে দেখো",
                 "positioning": positioning,
                 "fear_greed": fg,
                 "cvd_20_pct": (round(cvd_pct, 2) if cvd_real else None),
-                "cvd_note": ("শেষ ২০ বন্ধ candle-এর taker delta যোগফল (ভলিউমের %)"
+                "cvd_note": ("কেনা-বেচার চাপ (শেষ ২০ candle)"
                              if cvd_real else
-                             "CVD ডেটা এই উৎসে নেই (Bitget/OKX candle-এ taker ভাগ নেই) — ফোনে সরাসরি Binance চললে আসবে"),
+                             "ডেটা এই উৎসে নেই"),
                 "liquidation_zones": liq,
-                "paid_data_note": "অন্য এক্সচেঞ্জের সম্মিলিত OI/liquidation, on-chain flow, আসল সোশ্যাল সেন্টিমেন্ট, options GEX — এগুলোর ফ্রি ডেটা নেই (পেইড), তাই দেখানো হয় না। API key অন্যের সার্ভারে দিয়ো না।",
+                "paid_data_note": "কিছু ডেটা পেইড, ফ্রি নেই — দেখানো হয় না। API key কাউকে দিয়ো না।",
                 "engine_version": ENGINE_VERSION,
             }
         except Exception as exc:
