@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 import hmac
+import os
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -58,9 +59,12 @@ async def lifespan(app: FastAPI):
     app.state.http = httpx.AsyncClient(
         trust_env=False,
         headers={"User-Agent": "CYBER-SHR-1K-Signal-Engine/4.0"},
-        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        # আগে ২০টা connection-এ ১০০ কয়েনের request লাইনে দাঁড়াত
+        limits=httpx.Limits(max_connections=60, max_keepalive_connections=40),
     )
+    warm_task = asyncio.create_task(_warm_loop())
     yield
+    warm_task.cancel()
     await FEED.stop()
     await stop_worker()
     await app.state.http.aclose()
@@ -110,6 +114,38 @@ def rate_limit(request: Request, bucket: str, max_calls: int, window_sec: float)
         _rate_buckets.clear()
 
 
+# ---------- scan cache (stale-while-revalidate) + warm-up ----------
+# একই scan বারবার চাইলে আগের ফল সঙ্গে সঙ্গে, ব্যাকগ্রাউন্ডে হালনাগাদ।
+_SCAN_FRESH_SEC = 45.0
+_SCAN_STALE_SEC = 600.0
+_scan_cache: dict[tuple, tuple[float, dict]] = {}
+_scan_tasks: dict[tuple, "asyncio.Task"] = {}
+
+
+async def _warm_loop():
+    """প্রতি ৩ মিনিটে Futures 15m/5m-এর candle/deep cache গরম রাখা,
+    যাতে অ্যাপের প্রথম scan-ও দ্রুত আসে। WARM_SCAN=0 দিলে বন্ধ।
+    (Render ঘুমিয়ে গেলে এটা চলবে না — বাইরের keep-alive ping লাগবে।)"""
+    if os.getenv("WARM_SCAN", "1") == "0":
+        return
+    await asyncio.sleep(5)
+    while True:
+        try:
+            api = BinancePublic(app.state.http, market="futures")
+            symbols = await api.universe(100)
+            for interval in ("15m", "5m"):
+                sem = asyncio.Semaphore(12)
+                await asyncio.gather(
+                    *[analyze_symbol(api, sym, interval, sem) for sym in symbols],
+                    return_exceptions=True,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(180)
+
+
 # ---------- core scan ----------
 @app.get("/health")
 async def health():
@@ -140,7 +176,7 @@ async def scan(
     request: Request,
     interval: str = Query("5m", pattern="^(1m|3m|5m|15m)$"),
     universe_limit: int = Query(100, ge=0, le=200),
-    concurrency: int = Query(5, ge=1, le=8),
+    concurrency: int = Query(12, ge=1, le=24),
     min_score: int = Query(0, ge=0, le=100),
     signal_filter: str = Query("ALL", pattern="^(ALL|BUY|SELL|WAIT)$"),
     persist: int = Query(1, ge=0, le=1),
@@ -148,7 +184,30 @@ async def scan(
     notify: int = Query(1, ge=0, le=1),
     market: str = Query("spot", pattern="^(spot|futures)$"),
 ):
-    rate_limit(request, "scan", 20, 60)
+    rate_limit(request, "scan", 60, 60)
+    key = (market, interval, universe_limit, min_score, signal_filter)
+    hit = _scan_cache.get(key)
+    now = time.time()
+    if hit and now - hit[0] < _SCAN_FRESH_SEC:
+        return {**hit[1], "cached": True,
+                "cache_age_sec": round(now - hit[0], 1), "refreshing": False}
+    task = _scan_tasks.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_run_scan(
+            interval, universe_limit, concurrency, min_score,
+            signal_filter, persist, store_ml_features, notify, market, key))
+        _scan_tasks[key] = task
+    if hit and now - hit[0] < _SCAN_STALE_SEC:
+        # আগের ফল সঙ্গে সঙ্গে, নতুন হিসাব ব্যাকগ্রাউন্ডে চলছে
+        return {**hit[1], "cached": True,
+                "cache_age_sec": round(now - hit[0], 1), "refreshing": True}
+    payload = await task
+    return {**payload, "cached": False, "cache_age_sec": 0, "refreshing": False}
+
+
+async def _run_scan(interval, universe_limit, concurrency, min_score,
+                    signal_filter, persist, store_ml_features, notify,
+                    market, cache_key):
     api = BinancePublic(app.state.http, market=market)
     started = time.time()
     try:
@@ -172,26 +231,31 @@ async def scan(
     elapsed = round(time.time() - started, 2)
     notice = "Score is heuristic, not win probability. Paper-trade and out-of-sample validate."
 
-    run_id = None
-    if persist:
-        try:
-            run_id = save_scan(generated_at, interval, len(symbols), elapsed, results, notice)
-            purge_old()
-        except Exception:
-            run_id = None
+    # DB/ML-এর sync কাজ আলাদা thread-এ — event loop আটকে অন্য
+    # request (health/signal) ধীর হবে না
+    def _persist_and_ml():
+        run_id = None
+        if persist:
+            try:
+                run_id = save_scan(generated_at, interval, len(symbols),
+                                   elapsed, results, notice)
+                purge_old()
+            except Exception:
+                run_id = None
+        features_stored = 0
+        if store_ml_features:
+            try:
+                features_stored = store_features(results, interval=interval)
+            except Exception:
+                features_stored = 0
+        # ML অনুমান প্রতিটা কার্ডে (মডেল থাকলে)
+        for r in results:
+            if r.get("data_status") == "COMPLETE":
+                ml = predict_proba(r)
+                r["ml_probability"] = ml.get("p_buy") if ml.get("ok") else None
+        return run_id, features_stored
 
-    features_stored = 0
-    if store_ml_features:
-        try:
-            features_stored = store_features(results, interval=interval)
-        except Exception:
-            features_stored = 0
-
-    # ML অনুমান প্রতিটা কার্ডে (মডেল থাকলে)
-    for r in results:
-        if r.get("data_status") == "COMPLETE":
-            ml = predict_proba(r)
-            r["ml_probability"] = ml.get("p_buy") if ml.get("ok") else None
+    run_id, features_stored = await asyncio.to_thread(_persist_and_ml)
 
     # Paper অটো-ট্রেড: BUY/SELL এলে নিজে paper entry, SL/TP-তে বন্ধ।
     # খোলা position universe/filter-এর বাইরে থাকলেও তার দাম এনে mark করা হয়,
@@ -224,7 +288,8 @@ async def scan(
             for sym, px in await asyncio.gather(*[_last_price(x) for x in missing]):
                 if px:
                     mark_prices[sym] = px
-        paper_auto = auto_trade_from_scan(results, mark_prices=mark_prices)
+        paper_auto = await asyncio.to_thread(
+            lambda: auto_trade_from_scan(results, mark_prices=mark_prices))
     except Exception:
         pass
 
@@ -237,7 +302,7 @@ async def scan(
         except Exception:
             notified = 0
 
-    return {
+    payload = {
         "generated_at": generated_at,
         "interval": interval,
         "market": market,
@@ -253,6 +318,8 @@ async def scan(
         "engine_version": ENGINE_VERSION,
         "data_source": api.data_source,
     }
+    _scan_cache[cache_key] = (time.time(), payload)
+    return payload
 
 
 @app.get("/signal/{symbol}")

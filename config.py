@@ -54,10 +54,10 @@ class EngineConfig:
     # API / scan
     default_interval: str = "5m"
     default_universe: int = 100
-    default_concurrency: int = 5
-    max_concurrency: int = 8
+    default_concurrency: int = 12
+    max_concurrency: int = 24
     kline_limit: int = 120
-    universe_cache_sec: int = 60
+    universe_cache_sec: int = 300  # কয়েনের তালিকা ধীরে বদলায়
 
     # Persistence
     db_path: str = os.getenv("SIGNAL_DB", "signals.db")

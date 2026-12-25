@@ -23,7 +23,7 @@ SPOT_BASE = "https://data-api.binance.vision"
 BITGET_BASE = "https://api.bitget.com"
 OKX_BASE = "https://www.okx.com"
 
-ENGINE_VERSION = "4.12.0"
+ENGINE_VERSION = "4.13.0"
 
 FUTURES_SOURCE_LABELS = {
     "bitget": "futures-bitget (Binance Futures আটকানো, দাম প্রায় একই)",
@@ -197,31 +197,84 @@ def _safe_num(value, default=0.0):
         return default
 
 
-# ছোট TTL cache: অ্যাপ + cron একই সময়ে scan করলে upstream-এ দ্বিগুণ
-# request যাবে না (rate limit বাঁচে)। দাম এমনিতেই শেষ closed candle-এর।
-_KLINE_CACHE_TTL = 15.0
-_DEEP_CACHE_TTL = 10.0
-_kline_cache: dict[tuple, tuple[float, Any]] = {}
+# Cache: candle হিসাব শুধু বন্ধ candle দিয়ে হয়, তাই একই timeframe-এর
+# ডেটা পরের candle বন্ধ হওয়া পর্যন্ত হুবহু একই — cache-এর মেয়াদ সেই
+# সীমানা পর্যন্ত রাখলে ফল বদলায় না, কিন্তু বারবার scan প্রায় সঙ্গে
+# সঙ্গে আসে (আগে মাত্র ১৫ সেকেন্ড cache ছিল, ১০০ কয়েনে ~৩৩ সেকেন্ড)।
+_DEEP_CACHE_TTL = 25.0
+_kline_cache: dict[tuple, tuple[float, Any]] = {}   # key -> (expiry, value)
 _deep_cache: dict[tuple, tuple[float, Any]] = {}
 
 
-def _cache_get(cache: dict, key: tuple, ttl: float):
+def _cache_get(cache: dict, key: tuple, ttl: float | None = None):
     hit = cache.get(key)
-    if hit and time.time() - hit[0] < ttl:
+    if hit and time.time() < hit[0]:
         return hit[1]
     return None
 
 
-def _cache_put(cache: dict, key: tuple, value: Any) -> None:
-    if len(cache) > 2000:
+def _cache_put(cache: dict, key: tuple, value: Any, ttl: float = 15.0) -> None:
+    if len(cache) > 4000:
         cache.clear()
-    cache[key] = (time.time(), value)
+    cache[key] = (time.time() + ttl, value)
+
+
+def _kline_ttl(interval: str, end_time: int | None = None) -> float:
+    """পরের candle বন্ধ হওয়া পর্যন্ত সেকেন্ড (ঐতিহাসিক ডেটা ১ ঘণ্টা)।"""
+    if end_time:
+        return 3600.0
+    sec = _INTERVAL_MS.get(interval, 300_000) / 1000.0
+    remain = sec - (time.time() % sec)
+    # 4h/1d সীমানা উৎসভেদে আলাদা হতে পারে — সর্বোচ্চ ১ ঘণ্টা cache
+    return max(5.0, min(remain + 2.0, 3600.0))
+
+
+# Singleflight: একই ডেটা একসঙ্গে অনেকে চাইলে upstream-এ একটাই request
+_inflight: dict[tuple, "asyncio.Future"] = {}
+
+
+async def _singleflight(key: tuple, factory):
+    fut = _inflight.get(key)
+    if fut is not None:
+        return await asyncio.shield(fut)
+    fut = asyncio.get_running_loop().create_future()
+    _inflight[key] = fut
+    try:
+        result = await factory()
+        fut.set_result(result)
+        return result
+    except BaseException as exc:
+        fut.set_exception(exc)
+        # কেউ অপেক্ষা না করলে "exception never retrieved" সতর্কতা এড়াতে
+        fut.exception()
+        raise
+    finally:
+        _inflight.pop(key, None)
 
 
 def _is_geo_block(exc: Exception) -> bool:
     """Binance Futures দেশ থেকে আটকানো (451/403) কিনা।"""
     resp = getattr(exc, "response", None)
     return getattr(resp, "status_code", None) in (451, 403)
+
+
+# একসঙ্গে upstream request-এর সীমা — বেশি parallel হলে Bitget 429 দেয়,
+# retry-তে scan আরও ধীর হয়। ৩২টা একসঙ্গে যথেষ্ট দ্রুত ও নিরাপদ।
+_http_sem: asyncio.Semaphore | None = None
+
+
+def _get_http_sem() -> asyncio.Semaphore:
+    global _http_sem
+    if _http_sem is None:
+        _http_sem = asyncio.Semaphore(32)
+    return _http_sem
+
+
+# tickers থেকে পাওয়া সব কয়েনের funding (এক call-এ) — deep_data-তে
+# কয়েনপ্রতি আলাদা current-fund-rate call বাঁচে
+_ticker_funding: dict[str, tuple[float, float]] = {}
+# long/short ratio ৫ মিনিটে বদলায় — আলাদা cache
+_ls_cache: dict[str, tuple[float, float]] = {}
 
 
 class BinancePublic:
@@ -263,11 +316,13 @@ class BinancePublic:
         _data_mode["mode"] = mode
 
     async def _get_json(self, url: str, params: dict | None = None):
-        """GET + 429/5xx-এ সীমিত retry (Retry-After মান্য, সর্বোচ্চ ৫ সেকেন্ড)।"""
+        """GET + 429/5xx-এ সীমিত retry (Retry-After মান্য, সর্বোচ্চ ৩ সেকেন্ড)।
+        timeout ৮ সেকেন্ড — একটা ধীর কয়েন পুরো scan আটকে রাখবে না।"""
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
-                response = await self.client.get(url, params=params, timeout=15)
+                async with _get_http_sem():
+                    response = await self.client.get(url, params=params, timeout=8)
                 response.raise_for_status()
                 return response.json()
             except httpx.HTTPStatusError as exc:
@@ -281,12 +336,12 @@ class BinancePublic:
                     wait = float(exc.response.headers.get("Retry-After") or 0)
                 except (TypeError, ValueError):
                     wait = 0.0
-                await asyncio.sleep(min(max(wait, 0.5 * (attempt + 1)), 5.0))
+                await asyncio.sleep(min(max(wait, 0.4 * (attempt + 1)), 3.0))
             except httpx.TransportError as exc:
                 last_exc = exc
-                if attempt == 2:
+                if attempt >= 1:  # নেটওয়ার্ক ভুলে একবারই retry — দেরি কমাতে
                     raise
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(0.4)
         raise last_exc  # pragma: no cover
 
     async def get(self, path: str, params: dict | None = None):
@@ -327,6 +382,9 @@ class BinancePublic:
             })
         if not out:
             raise RuntimeError("Bitget tickers empty")
+        now = time.time()
+        for t in out:
+            _ticker_funding[t["symbol"]] = (now + 180, t["funding_rate"])
         return out
 
     async def _futures_tickers_okx(self) -> list[dict]:
@@ -424,34 +482,49 @@ class BinancePublic:
     async def _futures_deep_bitget(self, symbol: str, interval: str):
         period = interval if interval in ("5m", "15m") else "5m"
         base = {"symbol": symbol, "productType": "USDT-FUTURES"}
-        depth_raw, funding_raw, oi_raw, ls_raw = await asyncio.gather(
-            self._get_bitget(
+        # funding tickers-এর এক call থেকেই পাওয়া যায় (৩ মিনিট cache);
+        # long/short ৫ মিনিট cache — দুটোতেই কয়েনপ্রতি call বাঁচে
+        fund_hit = _ticker_funding.get(symbol)
+        ls_hit = _ls_cache.get(symbol)
+        calls: dict[str, Any] = {
+            "depth": self._get_bitget(
                 "/api/v2/mix/market/merge-depth",
-                {**base, "precision": "scale0", "limit": 20},
-            ),
-            self._get_bitget("/api/v2/mix/market/current-fund-rate", base),
-            self._get_bitget("/api/v2/mix/market/open-interest", base),
-            self._get_bitget(
+                {**base, "precision": "scale0", "limit": 20}),
+            "oi": self._get_bitget("/api/v2/mix/market/open-interest", base),
+        }
+        if not fund_hit or time.time() >= fund_hit[0]:
+            calls["funding"] = self._get_bitget(
+                "/api/v2/mix/market/current-fund-rate", base)
+        if not ls_hit or time.time() >= ls_hit[0]:
+            calls["ls"] = self._get_bitget(
                 "/api/v2/mix/market/account-long-short",
-                {**base, "period": period},
-            ),
-            return_exceptions=True,
-        )
+                {**base, "period": period})
+        keys = list(calls)
+        parts = dict(zip(keys, await asyncio.gather(
+            *calls.values(), return_exceptions=True)))
         # depth/funding/OI অপরিহার্য; long-short না এলে neutral 1.0
-        for part in (depth_raw, funding_raw, oi_raw):
-            if isinstance(part, Exception):
-                raise part
+        for name in ("depth", "funding", "oi"):
+            if isinstance(parts.get(name), Exception):
+                raise parts[name]
+        depth_raw = parts["depth"]
         depth = {
             "bids": [[str(p), str(q)] for p, q in (depth_raw.get("bids") or [])[:20]],
             "asks": [[str(p), str(q)] for p, q in (depth_raw.get("asks") or [])[:20]],
         }
-        funding = _safe_num((funding_raw or [{}])[0].get("fundingRate"))
-        oi_list = (oi_raw or {}).get("openInterestList") or [{}]
+        if "funding" in parts:
+            funding = _safe_num((parts["funding"] or [{}])[0].get("fundingRate"))
+            _ticker_funding[symbol] = (time.time() + 180, funding)
+        else:
+            funding = fund_hit[1]
+        oi_list = (parts["oi"] or {}).get("openInterestList") or [{}]
         oi_value = _safe_num(oi_list[0].get("size"))
-        long_short = 1.0
-        if isinstance(ls_raw, list) and ls_raw:
-            # তালিকার শেষটা সবচেয়ে নতুন
-            long_short = _safe_num(ls_raw[-1].get("longShortAccountRatio"), 1.0) or 1.0
+        if "ls" in parts and isinstance(parts["ls"], list) and parts["ls"]:
+            long_short = _safe_num(parts["ls"][-1].get("longShortAccountRatio"), 1.0) or 1.0
+            _ls_cache[symbol] = (time.time() + 300, long_short)
+        elif ls_hit:
+            long_short = ls_hit[1]
+        else:
+            long_short = 1.0
         return depth, funding, oi_value, long_short
 
     async def _futures_deep_okx(self, symbol: str):
@@ -602,12 +675,20 @@ class BinancePublic:
                      end_time: int | None = None):
         limit = limit or CONFIG.kline_limit
         cache_key = (self.market, symbol, interval, limit, end_time)
-        cached = _cache_get(_kline_cache, cache_key, _KLINE_CACHE_TTL)
+        cached = _cache_get(_kline_cache, cache_key)
         if cached is not None:
             return cached
+        return await _singleflight(
+            ("klines",) + cache_key,
+            lambda: self._klines_uncached(symbol, interval, limit, end_time, cache_key),
+        )
+
+    async def _klines_uncached(self, symbol: str, interval: str, limit: int,
+                               end_time: int | None, cache_key: tuple):
+        ttl = _kline_ttl(interval, end_time)
         if self.market == "futures":
             rows = await self._futures_klines(symbol, interval, limit, end_time)
-            _cache_put(_kline_cache, cache_key, rows)
+            _cache_put(_kline_cache, cache_key, rows, ttl)
             return rows
         params: dict[str, Any] = {"symbol": symbol, "interval": interval, "limit": limit}
         if end_time:
@@ -616,7 +697,7 @@ class BinancePublic:
             try:
                 rows = await self.get("/fapi/v1/klines", params)
                 self._set_mode("futures")
-                _cache_put(_kline_cache, cache_key, rows)
+                _cache_put(_kline_cache, cache_key, rows, ttl)
                 return rows
             except Exception as exc:
                 # ভুল symbol (400) বা 429-এ পুরো সার্ভার spot মোডে যাবে না;
@@ -628,19 +709,23 @@ class BinancePublic:
                 else:
                     self.mode = "spot-mirror"
         rows = await self.get_spot("/api/v3/klines", params)
-        _cache_put(_kline_cache, cache_key, rows)
+        _cache_put(_kline_cache, cache_key, rows, ttl)
         return rows
 
     async def deep_data(self, symbol: str, interval: str):
         cache_key = (self.market, self.mode, symbol, interval)
-        cached = _cache_get(_deep_cache, cache_key, _DEEP_CACHE_TTL)
+        cached = _cache_get(_deep_cache, cache_key)
         if cached is not None:
             return cached
-        result = await self._deep_data_uncached(symbol, interval)
-        # ব্যর্থ (Exception-ওয়ালা) ফল cache নয় — পরের call আবার চেষ্টা করবে
-        if not any(isinstance(v, Exception) for v in result):
-            _cache_put(_deep_cache, cache_key, result)
-        return result
+
+        async def _fetch():
+            result = await self._deep_data_uncached(symbol, interval)
+            # ব্যর্থ (Exception-ওয়ালা) ফল cache নয় — পরের call আবার চেষ্টা করবে
+            if not any(isinstance(v, Exception) for v in result):
+                _cache_put(_deep_cache, cache_key, result, _DEEP_CACHE_TTL)
+            return result
+
+        return await _singleflight(("deep",) + cache_key, _fetch)
 
     async def _deep_data_uncached(self, symbol: str, interval: str):
         if self.market == "futures":
@@ -711,23 +796,29 @@ _btc_trend_cache: dict[str, tuple[float, int, str]] = {}
 
 async def btc_trend(api: "BinancePublic") -> tuple[int, str]:
     """BTC 1h/4h ট্রেন্ড: দুটোই একদিকে হলে সেই দিক, নইলে 0 (নিরপেক্ষ)।
-    শুধু বন্ধ candle দিয়ে হিসাব (candle_features চলমান candle বাদ দেয়)।"""
+    শুধু বন্ধ candle দিয়ে হিসাব — পরের 1h candle বন্ধ হওয়া পর্যন্ত cache।"""
     now = time.time()
     hit = _btc_trend_cache.get(api.market)
-    if hit and now - hit[0] < 120:
+    if hit and now < hit[0]:
         return hit[1], hit[2]
-    try:
-        rows_1h, rows_4h = await asyncio.gather(
-            api.klines("BTCUSDT", "1h"), api.klines("BTCUSDT", "4h"))
-        t1 = int(candle_features(rows_1h)["trend"])
-        t4 = int(candle_features(rows_4h)["trend"])
-        direction = t4 if t1 == t4 else 0
-        label = {1: "ওপরে", -1: "নিচে", 0: "নিরপেক্ষ"}[direction]
-        detail = f"BTC ট্রেন্ড (1h/4h): {label}"
-    except Exception:
-        direction, detail = 0, "BTC ট্রেন্ডের ডেটা আসেনি — ফিল্টার প্রয়োগ হয়নি"
-    _btc_trend_cache[api.market] = (now, direction, detail)
-    return direction, detail
+
+    async def _fetch():
+        try:
+            rows_1h, rows_4h = await asyncio.gather(
+                api.klines("BTCUSDT", "1h"), api.klines("BTCUSDT", "4h"))
+            t1 = int(candle_features(rows_1h)["trend"])
+            t4 = int(candle_features(rows_4h)["trend"])
+            direction = t4 if t1 == t4 else 0
+            label = {1: "ওপরে", -1: "নিচে", 0: "নিরপেক্ষ"}[direction]
+            detail = f"BTC ট্রেন্ড (1h/4h): {label}"
+            expiry = time.time() + _kline_ttl("1h")
+        except Exception:
+            direction, detail = 0, "BTC ট্রেন্ডের ডেটা আসেনি — ফিল্টার প্রয়োগ হয়নি"
+            expiry = time.time() + 60
+        _btc_trend_cache[api.market] = (expiry, direction, detail)
+        return direction, detail
+
+    return await _singleflight(("btc_trend", api.market), _fetch)
 
 
 def _score_components(primary: dict, feats: dict, deep_parts: tuple) -> dict:
@@ -833,13 +924,16 @@ _funding_hist_cache: dict[str, tuple[float, list[float]]] = {}
 _btc_return_cache: dict[tuple, tuple[float, float | None]] = {}
 
 
-async def funding_percentile(api: "BinancePublic", symbol: str, current: float) -> float | None:
-    """গত ~১০০ funding-এর মধ্যে এখনকার percentile (0-100); ডেটা না এলে None।"""
+async def funding_history(api: "BinancePublic", symbol: str) -> list[float]:
+    """গত ~১০০ funding-এর ইতিহাস; funding ৮ ঘণ্টায় একবার বদলায় বলে
+    ১ ঘণ্টা cache (ব্যর্থ হলে ১০ মিনিট — বারবার ব্যর্থ call নয়)।"""
     now = time.time()
     hit = _funding_hist_cache.get(symbol)
-    hist = hit[1] if hit and now - hit[0] < 1800 else None
-    if hist is None:
-        hist = []
+    if hit and now < hit[0]:
+        return hit[1]
+
+    async def _fetch():
+        hist: list[float] = []
         try:
             if api.market == "futures":
                 rows = await api._get_bitget(
@@ -851,31 +945,49 @@ async def funding_percentile(api: "BinancePublic", symbol: str, current: float) 
                 hist = [_safe_num(r.get("fundingRate")) for r in (rows or []) if isinstance(r, dict)]
         except Exception:
             hist = []
-        _funding_hist_cache[symbol] = (now, hist)
+        _funding_hist_cache[symbol] = (time.time() + (3600 if hist else 600), hist)
+        return hist
+
+    return await _singleflight(("funding_hist", api.market, symbol), _fetch)
+
+
+def _percentile_of(hist: list[float], current: float) -> float | None:
     if len(hist) < 20:
         return None
     return sum(1 for x in hist if x <= current) / len(hist) * 100
 
 
+async def funding_percentile(api: "BinancePublic", symbol: str, current: float) -> float | None:
+    """গত ~১০০ funding-এর মধ্যে এখনকার percentile (0-100); ডেটা না এলে None।"""
+    return _percentile_of(await funding_history(api, symbol), current)
+
+
 async def btc_return_12(api: "BinancePublic", interval: str) -> float | None:
-    """BTC-র 12-candle রিটার্ন % (RS হিসাবের জন্য), ২ মিনিট cache।"""
+    """BTC-র 12-candle রিটার্ন % (RS হিসাবের জন্য) — বন্ধ candle-এর হিসাব
+    বলে পরের candle বন্ধ হওয়া পর্যন্ত cache।"""
     key = (api.market, interval)
-    now = time.time()
     hit = _btc_return_cache.get(key)
-    if hit and now - hit[0] < 120:
+    if hit and time.time() < hit[0]:
         return hit[1]
-    ret = None
-    try:
-        ret = float(candle_features(await api.klines("BTCUSDT", interval))["return_12_pct"])
-    except Exception:
+
+    async def _fetch():
         ret = None
-    _btc_return_cache[key] = (now, ret)
-    return ret
+        try:
+            ret = float(candle_features(await api.klines("BTCUSDT", interval))["return_12_pct"])
+        except Exception:
+            ret = None
+        _btc_return_cache[key] = (
+            time.time() + (_kline_ttl(interval) if ret is not None else 60), ret)
+        return ret
+
+    return await _singleflight(("btc_return",) + key, _fetch)
 
 
 # ---------- প্ল্যাটফর্ম গবেষণা ফিচার (ফ্রি পাবলিক API) ----------
 _positioning_cache: dict[str, tuple[float, dict]] = {}
 _binance_stats_blocked_until = 0.0
+_positioning_ok = False          # একবার সফল হলে parallel চলতে পারে
+_positioning_probe_lock: asyncio.Lock | None = None
 _fear_greed_cache: tuple[float, dict | None] = (0.0, None)
 
 
@@ -889,7 +1001,7 @@ async def positioning_panel(api: "BinancePublic", symbol: str, interval: str) ->
     global _binance_stats_blocked_until
     now = time.time()
     hit = _positioning_cache.get(symbol)
-    if hit and now - hit[0] < 300:
+    if hit and now < hit[0]:
         return hit[1]
     empty = {
         "global_long_short": None, "top_account_long_short": None,
@@ -897,8 +1009,35 @@ async def positioning_panel(api: "BinancePublic", symbol: str, interval: str) ->
         "basis_pct": None,
         "note": "Binance positioning ডেটা সার্ভার থেকে আসেনি/আটকানো — ফোনে সরাসরি Binance Futures চললে কার্ডে আসল মান আসবে, সাজানো মান নয়",
     }
-    if now < _binance_stats_blocked_until:
+    # Binance এই সার্ভার থেকে দেশ-ব্লক (451) জানা থাকলে প্রতিটা কয়েনে
+    # ৫টা করে ব্যর্থ call করে scan ধীর করার মানে নেই — সরাসরি সৎ নোট।
+    if _data_mode["mode"] == "spot-mirror" or now < _binance_stats_blocked_until:
+        _positioning_cache[symbol] = (now + 600, empty)
         return empty
+    if not _positioning_ok:
+        # প্রথমবার একটা কয়েন দিয়েই যাচাই — আটকানো থাকলে ১০০ কয়েনে
+        # ৫টা করে ব্যর্থ call হবে না, বাকিরা অপেক্ষা করে সৎ নোট পাবে
+        global _positioning_probe_lock
+        if _positioning_probe_lock is None:
+            _positioning_probe_lock = asyncio.Lock()
+        async with _positioning_probe_lock:
+            hit = _positioning_cache.get(symbol)
+            if hit and time.time() < hit[0]:
+                return hit[1]
+            if _positioning_ok or time.time() < _binance_stats_blocked_until:
+                pass  # নিচে স্বাভাবিক পথে যাবে / blocked নোট পাবে
+            else:
+                return await _positioning_fetch(api, symbol, interval, empty)
+        if time.time() < _binance_stats_blocked_until:
+            _positioning_cache[symbol] = (time.time() + 600, empty)
+            return empty
+    return await _positioning_fetch(api, symbol, interval, empty)
+
+
+async def _positioning_fetch(api: "BinancePublic", symbol: str,
+                             interval: str, empty: dict) -> dict:
+    global _binance_stats_blocked_until, _positioning_ok
+    now = time.time()
     period = interval if interval in ("5m", "15m") else "5m"
     base = {"symbol": symbol, "period": period, "limit": 1}
     try:
@@ -928,12 +1067,15 @@ async def positioning_panel(api: "BinancePublic", symbol: str, interval: str) ->
             "note": "Binance ফ্রি statistics (শেষ ~৩০ দিনের ডেটা, key লাগে না)",
         }
         if all(out[k] is None for k in out if k != "note"):
-            _binance_stats_blocked_until = now + 600
+            _binance_stats_blocked_until = now + 3600
+            _positioning_cache[symbol] = (now + 600, empty)
             return empty
-        _positioning_cache[symbol] = (now, out)
+        _positioning_ok = True
+        _positioning_cache[symbol] = (now + 300, out)
         return out
     except Exception:
-        _binance_stats_blocked_until = now + 600
+        _binance_stats_blocked_until = now + 3600
+        _positioning_cache[symbol] = (now + 600, empty)
         return empty
 
 
@@ -941,17 +1083,23 @@ async def fear_greed(api: "BinancePublic") -> dict | None:
     """Alternative.me Fear & Greed (ফ্রি, দৈনিক) — সোশ্যাল ডেটা নয়, বাজারের মেজাজ।"""
     global _fear_greed_cache
     now = time.time()
-    if _fear_greed_cache[1] is not None and now - _fear_greed_cache[0] < 3600:
+    if now < _fear_greed_cache[0]:
         return _fear_greed_cache[1]
-    try:
-        data = await api._get_json("https://api.alternative.me/fng/", {"limit": 1})
-        row = (data.get("data") or [{}])[0]
-        out = {"value": int(_safe_num(row.get("value"))),
-               "label": str(row.get("value_classification") or "")}
-        _fear_greed_cache = (now, out)
-        return out
-    except Exception:
-        return None
+
+    async def _fetch():
+        global _fear_greed_cache
+        try:
+            data = await api._get_json("https://api.alternative.me/fng/", {"limit": 1})
+            row = (data.get("data") or [{}])[0]
+            out = {"value": int(_safe_num(row.get("value"))),
+                   "label": str(row.get("value_classification") or "")}
+            _fear_greed_cache = (time.time() + 3600, out)
+            return out
+        except Exception:
+            _fear_greed_cache = (time.time() + 600, None)
+            return None
+
+    return await _singleflight(("fear_greed",), _fetch)
 
 
 def liquidation_zones_model(price: float, open_interest_qty: float) -> dict:
@@ -1068,16 +1216,24 @@ async def analyze_symbol(
 ) -> dict[str, Any]:
     async with sem:
         try:
-            # বন্ধ candle-ই শুধু: candle_features চলমান (repaint) candle বাদ দেয়
+            # বন্ধ candle-ই শুধু: candle_features চলমান (repaint) candle বাদ দেয়।
+            # স্বাধীন সব ডেটা একসঙ্গে টানা হয় (আগে funding/positioning/
+            # Fear&Greed/BTC ট্রেন্ড পরপর আসত বলে scan ধীর হতো)।
             fetch_tfs = list(dict.fromkeys([interval, *INTERVALS]))
-            kline_sets = await asyncio.gather(
-                *(api.klines(symbol, tf) for tf in fetch_tfs)
+            is_btc = symbol == "BTCUSDT"
+            (kline_sets, deep, btc_pair, btc_ret, fg) = await asyncio.gather(
+                asyncio.gather(*(api.klines(symbol, tf) for tf in fetch_tfs)),
+                api.deep_data(symbol, interval),
+                (asyncio.sleep(0, result=(0, "BTC নিজেই — ফিল্টার প্রযোজ্য নয়"))
+                 if is_btc else btc_trend(api)),
+                (asyncio.sleep(0, result=None) if is_btc
+                 else btc_return_12(api, interval)),
+                fear_greed(api),
             )
             feats = {
                 tf: candle_features(rows) for tf, rows in zip(fetch_tfs, kline_sets)
             }
             primary = feats[interval]
-            deep = await api.deep_data(symbol, interval)
 
             missing = [
                 name
@@ -1115,6 +1271,23 @@ async def analyze_symbol(
             if diag.get("risk_ok"):
                 aligned += 1
 
+            # ভারী অতিরিক্ত ডেটা (funding ইতিহাস + positioning) শুধু
+            # সিগন্যালের কাছাকাছি score হলেই টানা হয় — ১০০ কয়েনের
+            # বেশিরভাগই WAIT, তাদের জন্য ৬টা করে call scan ধীর করে।
+            if score >= 50:
+                funding_hist, positioning = await asyncio.gather(
+                    funding_history(api, symbol),
+                    positioning_panel(api, symbol, interval),
+                )
+            else:
+                funding_hist = []
+                positioning = {
+                    "global_long_short": None, "top_account_long_short": None,
+                    "top_position_long_short": None,
+                    "taker_buy_sell_stats": None, "basis_pct": None,
+                    "note": "Score কম (সিগন্যালের কাছাকাছি নয়) বলে positioning/funding-ইতিহাস টানা হয়নি — কার্ড খুললে পুরো হিসাব আসবে",
+                }
+
             # ---- v4.11.0 ফিল্টার ও সতর্কতা ----
             warnings: list[str] = []
             blocked = False
@@ -1136,7 +1309,7 @@ async def analyze_symbol(
             if abs(diag["funding"]) > CONFIG.funding_extreme and diag["oi_change"] > 0.5:
                 warnings.append("⚠️ Funding চরম ও OI বাড়ছে — ভিড় বেশি, হঠাৎ উল্টো ঝাঁকুনির ঝুঁকি")
             # BTC ট্রেন্ড ফিল্টার: বাজারের বিরুদ্ধে altcoin সিগন্যাল বন্ধ
-            btc_dir, btc_detail = (0, "BTC নিজেই — ফিল্টার প্রযোজ্য নয়") if symbol == "BTCUSDT" else await btc_trend(api)
+            btc_dir, btc_detail = btc_pair
             if btc_dir == -1 and direction == "BUY":
                 blocked = True
                 warnings.append("⛔ BTC 1h/4h ডাউনট্রেন্ডে — altcoin BUY বন্ধ (বাজারের বিরুদ্ধে সিগন্যাল)")
@@ -1157,8 +1330,8 @@ async def analyze_symbol(
                 or (direction == "SELL" and primary["breakout"] < 0)):
                 score = max(0, score - 5)
                 warnings.append("⚠️ সাইডওয়ে বাজারে breakout প্রায়ই ভুয়া হয় — সিগন্যাল দুর্বল ধরা হলো (score -5)")
-            # Funding percentile
-            funding_pctile = await funding_percentile(api, symbol, diag["funding"])
+            # Funding percentile (ইতিহাস আগেই সমান্তরালে আনা হয়েছে)
+            funding_pctile = _percentile_of(funding_hist, diag["funding"])
             if funding_pctile is not None and funding_pctile >= 90:
                 warnings.append(f"⚠️ Funding ইতিহাসের {funding_pctile:.0f} percentile-এ — BUY ভিড় চরম, হঠাৎ উল্টো ঝাঁকুনির ঝুঁকি")
                 if direction == "BUY":
@@ -1171,7 +1344,6 @@ async def analyze_symbol(
             if symbol == "BTCUSDT":
                 rs_vs_btc = 0.0
             else:
-                btc_ret = await btc_return_12(api, interval)
                 rs_vs_btc = (primary.get("return_12_pct", 0) - btc_ret) if btc_ret is not None else None
             if rs_vs_btc is not None and direction == "BUY" and rs_vs_btc < -2.0:
                 score = max(0, score - 3)
@@ -1180,9 +1352,7 @@ async def analyze_symbol(
                 score = max(0, score - 3)
                 warnings.append(f"⚠️ BTC-র তুলনায় শক্তিশালী (RS {rs_vs_btc:+.1f}%) — SELL সিগন্যাল দুর্বল (score -3)")
 
-            # ---- প্ল্যাটফর্ম গবেষণা ফিচার (ফ্রি ডেটা) ----
-            positioning = await positioning_panel(api, symbol, interval)
-            fg = await fear_greed(api)
+            # ---- প্ল্যাটফর্ম গবেষণা ফিচার (ফ্রি ডেটা, আগেই সমান্তরালে আনা) ----
             gls = positioning.get("global_long_short")
             tls = positioning.get("top_position_long_short") or positioning.get("top_account_long_short")
             if gls is not None and gls >= 2.5:
