@@ -23,7 +23,7 @@ SPOT_BASE = "https://data-api.binance.vision"
 BITGET_BASE = "https://api.bitget.com"
 OKX_BASE = "https://www.okx.com"
 
-ENGINE_VERSION = "4.14.0"
+ENGINE_VERSION = "4.15.0"
 
 FUTURES_SOURCE_LABELS = {
     "bitget": "Bitget ডেটা (দাম প্রায় একই)",
