@@ -23,7 +23,7 @@ SPOT_BASE = "https://data-api.binance.vision"
 BITGET_BASE = "https://api.bitget.com"
 OKX_BASE = "https://www.okx.com"
 
-ENGINE_VERSION = "4.11.0"
+ENGINE_VERSION = "4.12.0"
 
 FUTURES_SOURCE_LABELS = {
     "bitget": "futures-bitget (Binance Futures আটকানো, দাম প্রায় একই)",
@@ -981,7 +981,7 @@ def liquidation_zones_model(price: float, open_interest_qty: float) -> dict:
 
 def pump_sell_analysis(rows_15m, rows_1d, change_pct: float,
                        funding_rate: float | None = None) -> dict[str, Any]:
-    """নতুন কয়েনের পাম্প-শেষ (exhaustion) SELL হিসাব — বন্ধ candle-এ।
+    """সবচেয়ে বেশি ওঠা কয়েনের পাম্প-শেষ (exhaustion) SELL হিসাব — বন্ধ candle-এ।
 
     লক্ষণ: RSI চরম, volume কমছে, funding চরম, হাই থেকে নামতে শুরু,
     RSI bearish ডাইভারজেন্স। SL হাইয়ের ওপরে (ATR-ভিত্তিক), TP = 1.5R।
@@ -1056,7 +1056,7 @@ def pump_sell_analysis(rows_15m, rows_1d, change_pct: float,
         "entry_price": price, "sl_price": sl_price, "tp_price": tp_price,
         "sl_pct": round((sl_price / price - 1) * 100, 2) if price else 0.0,
         "tp_pct": round((1 - tp_price / price) * 100, 2) if price else 0.0,
-        "warning_bn": ("⚠️ নতুন কয়েনে ঝুঁকি বেশি — পাম্প আরও বাড়তে পারে। "
+        "warning_bn": ("⚠️ পাম্প করা কয়েনে ঝুঁকি বেশি — পাম্প আরও বাড়তে পারে। "
                        "স্টপ লস ছাড়া SELL নয়, লাভের গ্যারান্টি নেই। আসল order অ্যাপ পাঠায় না।"),
     }
 

@@ -710,10 +710,22 @@ async def _market_overview_uncached(market: str):
     new_coins.sort(key=lambda x: x["change_pct"], reverse=True)
 
 
-    # ---- পাম্প SELL: নতুন কয়েনের মধ্যে সবচেয়ে বেশি হাই হওয়াগুলোর
-    # পাম্প-শেষ SELL হিসাব (RSI/volume/funding/হাই থেকে নামা + SL/TP) ----
+    # ---- পাম্প SELL: সব কয়েনের মধ্যে ২৪ ঘণ্টায় সবচেয়ে বেশি হাই হওয়াগুলোর
+    # পাম্প-শেষ SELL হিসাব (RSI/volume/funding/হাই থেকে নামা + SL/TP)।
+    # নতুন কয়েন (৩১ দিনের কম) ওঠা থাকলে আগে, তারপর বাকি gainers —
+    # নতুন কয়েন মাত্র ১টা থাকলেও তালিকা খালি হবে না। ----
     ticker_by_symbol = {t.get("symbol"): t for t in tickers}
-    pump_candidates = [c for c in new_coins if c["change_pct"] > 0][:10]
+    pump_candidates = []
+    seen_symbols = set()
+    for c in new_coins:  # change_pct অনুযায়ী সাজানো, ওঠাগুলো আগে
+        if c["change_pct"] > 0 and c["symbol"] not in seen_symbols:
+            pump_candidates.append({**c, "is_new": True})
+            seen_symbols.add(c["symbol"])
+    for c in gainers:  # সব Futures/Spot কয়েনের মধ্যে সবচেয়ে বেশি ওঠা আগে
+        if c["change_pct"] > 0 and c["symbol"] not in seen_symbols:
+            pump_candidates.append({**c, "is_new": False})
+            seen_symbols.add(c["symbol"])
+    pump_candidates = pump_candidates[:10]
     pump_sem = asyncio.Semaphore(4)
 
     async def pump_of(c):
@@ -744,8 +756,9 @@ async def _market_overview_uncached(market: str):
                       "সেলিং-এর সম্ভাবনা প্রচুর বেশি। তবে পাম্প আরও বাড়তে পারে, "
                       "স্টপ লস ছাড়া SELL নয়, লাভের গ্যারান্টি নেই।")
     else:
-        pump_alert = ("এখন নতুন কয়েনের মধ্যে প্রচুর হাই হওয়া কয়েন নেই — "
-                      "তালিকায় SELL score দেখে নজর রাখো। স্টপ লস ছাড়া SELL নয়।")
+        pump_alert = ("এখন সব কয়েনের মধ্যে প্রচুর হাই হওয়া কয়েন নেই — "
+                      "তালিকায় সবচেয়ে বেশি ওঠা কয়েনগুলোর SELL score দেখে নজর রাখো। "
+                      "স্টপ লস ছাড়া SELL নয়।")
 
     if market == "futures":
         note = (
@@ -753,7 +766,8 @@ async def _market_overview_uncached(market: str):
             "এই দেশ/Render থেকে আটকানো, দাম প্রায় একই কিন্তু হুবহু নয়। "
             f"নতুন কয়েন মানে Futures-এ দৈনিক candle ৩১ দিনের কম (বেশি volume-এর প্রথম {cand_limit}টা যাচাই, "
             "তাই একদম ছোট নতুন কয়েন বাদ পড়তে পারে)। "
-            "Gainers/Losers-এ ২৪ঘণ্টায় অন্তত ১০ লাখ USDT volume-এর কয়েনই আছে।"
+            "Gainers/Losers-এ ২৪ঘণ্টায় অন্তত ১০ লাখ USDT volume-এর কয়েনই আছে। "
+            "পাম্প SELL সব Futures কয়েনের মধ্যে ২৪ ঘণ্টায় সবচেয়ে বেশি ওঠা কয়েনগুলোতে হিসাব হয়, নতুন কয়েন থাকলে আগে।"
         )
         if ages_known == 0:
             note += " দৈনিক candle বয়স যাচাই করা যায়নি বলে নতুন কয়েনের তালিকা খালি।"
@@ -762,7 +776,8 @@ async def _market_overview_uncached(market: str):
         note = (
             "নতুন কয়েন মানে Binance Spot-এ দৈনিক candle ৩১ দিনের কম এমন কয়েন "
             "(বেশি volume-এর প্রথম ১৫০টা যাচাই করা হয়, তাই একদম ছোট নতুন কয়েন বাদ পড়তে পারে)। "
-            "Gainers/Losers-এ ২৪ঘণ্টায় অন্তত ১০ লাখ USDT volume-এর কয়েনই আছে।"
+            "Gainers/Losers-এ ২৪ঘণ্টায় অন্তত ১০ লাখ USDT volume-এর কয়েনই আছে। "
+            "পাম্প SELL সব Spot কয়েনের মধ্যে ২৪ ঘণ্টায় সবচেয়ে বেশি ওঠা কয়েনগুলোতে হিসাব হয়, নতুন কয়েন থাকলে আগে।"
         )
         data_source = "spot-mirror (funding/OI নেই)"
 
